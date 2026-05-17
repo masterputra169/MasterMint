@@ -1,0 +1,26 @@
+@import "tailwindcss";
+
+:root {
+  --background: #080b12;
+  --foreground: #eef4ff;
+  --muted: #7d8aa3;
+  --surface: #101624;
+  --accent: #72f7c7;
+  --danger: #ff6b6b;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: radial-gradient(circle at top left, #162033 0, var(--background) 42%);
+  color: var(--foreground);
+  font-family: Arial, Helvetica, sans-serif;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}

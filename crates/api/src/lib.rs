@@ -1,0 +1,169 @@
+use std::sync::Arc;
+
+use axum::{
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use chrono::{DateTime, Utc};
+use detection::{DetectionRequest, MockDetectionService};
+use rpc::RpcManager;
+use serde::Serialize;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub rpc: RpcManager,
+    pub detection: MockDetectionService,
+    pub started_at: DateTime<Utc>,
+    pub chain_id: u64,
+    pub mode: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HealthResponse {
+    pub status: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SystemInfoResponse {
+    pub current_block: u64,
+    pub uptime_seconds: i64,
+    pub chain_id: u64,
+    pub mode: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ErrorResponse {
+    pub error: String,
+}
+
+pub fn app(state: AppState) -> Router {
+    Router::new()
+        .route("/api/v1/health", get(health))
+        .route("/api/v1/system/info", get(system_info))
+        .route("/api/v1/detection/analyze", post(analyze_detection))
+        .with_state(Arc::new(state))
+}
+
+async fn health() -> Json<HealthResponse> {
+    Json(HealthResponse {
+        status: "ok".to_string(),
+    })
+}
+
+async fn system_info(State(state): State<Arc<AppState>>) -> Response {
+    match state.rpc.current_block().await {
+        Ok(current_block) => Json(SystemInfoResponse {
+            current_block,
+            uptime_seconds: (Utc::now() - state.started_at).num_seconds(),
+            chain_id: state.chain_id,
+            mode: state.mode.clone(),
+        })
+        .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: error.to_string(),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+async fn analyze_detection(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<DetectionRequest>,
+) -> Response {
+    if request.url.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "VALIDATION_FAILED".to_string(),
+            }),
+        )
+            .into_response();
+    }
+
+    match state.detection.analyze(request).await {
+        Ok(report) => Json(report).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: error.to_string(),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    fn test_state() -> AppState {
+        AppState {
+            rpc: RpcManager::mock(21_000_000),
+            detection: MockDetectionService::mock(),
+            started_at: Utc::now(),
+            chain_id: 11155111,
+            mode: "mock".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn health_returns_ok() {
+        let response = app(test_state())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn system_info_returns_current_block() {
+        let response = app(test_state())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/system/info")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn detection_analyze_returns_report() {
+        let response = app(test_state())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/detection/analyze")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "url": "https://opensea.io/collection/example-drop",
+                            "chain_id": 11155111
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+}

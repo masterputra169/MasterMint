@@ -1,0 +1,12 @@
+[package]
+name = "store"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+chrono = { workspace = true }
+core = { path = "../core" }
+redis = { workspace = true }
+sqlx = { workspace = true }
+uuid = { workspace = true }

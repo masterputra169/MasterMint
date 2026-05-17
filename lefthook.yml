@@ -1,0 +1,21 @@
+pre-commit:
+  parallel: true
+  commands:
+    rust-fmt:
+      glob: "*.rs"
+      run: cargo fmt --all
+    rust-clippy:
+      glob: "*.rs"
+      run: cargo clippy --workspace --all-targets -- -D warnings
+    frontend-typecheck:
+      root: frontend
+      glob: "*.{ts,tsx}"
+      run: pnpm typecheck
+
+pre-push:
+  commands:
+    rust-test:
+      run: cargo test --workspace
+    frontend-build:
+      root: frontend
+      run: pnpm build

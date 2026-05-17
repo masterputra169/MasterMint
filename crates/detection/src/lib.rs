@@ -1,0 +1,438 @@
+use std::time::Instant;
+
+use async_trait::async_trait;
+
+const MOCK_CONTRACT: &str = "0x0000000000000000000000000000000000000000";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind")]
+pub enum UrlKind {
+    OpenSeaDrop { slug: String, chain: String },
+    OpenSeaCollection { slug: String },
+    EtherscanContract { address: String },
+    CustomSite { url: String },
+    DirectContract { address: String },
+    Unknown,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct CandidateContract {
+    pub address: String,
+    pub score: u32,
+    pub verified: bool,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct FunctionDescriptor {
+    pub name: String,
+    pub selector: String,
+    pub inputs: Vec<String>,
+    pub payable: bool,
+    pub visibility: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ResolvedAbi {
+    pub source: String,
+    pub functions: Vec<FunctionDescriptor>,
+    pub is_proxy: bool,
+    pub implementation: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct FunctionCandidate {
+    pub name: String,
+    pub selector: String,
+    pub score: u32,
+    pub payable: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub enum Confidence {
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind")]
+pub enum TriggerSpec {
+    Manual,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct DetectionRequest {
+    pub url: String,
+    pub chain_id: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct DetectionReport {
+    pub url: String,
+    pub url_kind: UrlKind,
+    pub contracts_found: Vec<CandidateContract>,
+    pub selected_contract: Option<String>,
+    pub abi: Option<ResolvedAbi>,
+    pub mint_function: Option<FunctionCandidate>,
+    pub price_wei: Option<String>,
+    pub max_per_tx: Option<u32>,
+    pub trigger: TriggerSpec,
+    pub confidence: Confidence,
+    pub warnings: Vec<String>,
+    pub elapsed_ms: u64,
+}
+
+#[async_trait]
+pub trait ContractResolver: Send + Sync + Clone {
+    async fn resolve_contracts(&self, kind: &UrlKind) -> anyhow::Result<Vec<CandidateContract>>;
+}
+
+#[async_trait]
+pub trait AbiResolver: Send + Sync + Clone {
+    async fn resolve_abi(&self, address: &str, chain_id: u64) -> anyhow::Result<ResolvedAbi>;
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MockContractResolver;
+
+#[derive(Debug, Clone, Default)]
+pub struct MockAbiResolver;
+
+#[derive(Debug, Clone)]
+pub struct DetectionService<R, A> {
+    contract_resolver: R,
+    abi_resolver: A,
+}
+
+pub type MockDetectionService = DetectionService<MockContractResolver, MockAbiResolver>;
+
+pub fn classify_url(input: &str) -> UrlKind {
+    let value = input.trim();
+    if is_contract_address(value) {
+        return UrlKind::DirectContract {
+            address: value.to_string(),
+        };
+    }
+
+    if let Some(path) = value.strip_prefix("https://opensea.io/") {
+        let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+        if parts.len() >= 2 && parts[0] == "collection" {
+            return UrlKind::OpenSeaCollection {
+                slug: parts[1].to_string(),
+            };
+        }
+        if parts.len() >= 3 && parts[0] == "assets" {
+            return UrlKind::OpenSeaDrop {
+                slug: parts[2].to_string(),
+                chain: parts[1].to_string(),
+            };
+        }
+    }
+
+    if let Some(path) = value.strip_prefix("https://etherscan.io/address/") {
+        let address = path.trim_matches('/');
+        if is_contract_address(address) {
+            return UrlKind::EtherscanContract {
+                address: address.to_string(),
+            };
+        }
+    }
+
+    if value.starts_with("http://") || value.starts_with("https://") {
+        return UrlKind::CustomSite {
+            url: value.to_string(),
+        };
+    }
+
+    UrlKind::Unknown
+}
+
+pub fn score_mint_function(function: &FunctionDescriptor) -> u32 {
+    let name = function.name.to_lowercase();
+    let mut score: u32 = match name.as_str() {
+        "mint" => 100,
+        "publicmint" | "mintpublic" => 90,
+        "claim" => 70,
+        "purchase" | "buy" => 60,
+        "drop" | "redeem" => 50,
+        value if value.starts_with("mint") => 40,
+        value if value.starts_with("claim") => 30,
+        _ => 0,
+    };
+
+    if function.payable {
+        score += 20;
+    }
+    if function.inputs.as_slice() == ["uint256"] {
+        score += 30;
+    }
+    if function.inputs.iter().any(|input| input == "bytes32[]") {
+        score += 15;
+    }
+    if matches!(function.visibility.as_str(), "external" | "public") {
+        score += 10;
+    }
+    if name.contains("admin") || name.contains("owner") {
+        score = score.saturating_sub(50);
+    }
+    if name.contains("test") || name.contains("dev") {
+        score = score.saturating_sub(30);
+    }
+
+    score
+}
+
+pub fn rank_mint_functions(abi: &ResolvedAbi) -> Vec<FunctionCandidate> {
+    let mut candidates: Vec<FunctionCandidate> = abi
+        .functions
+        .iter()
+        .map(|function| FunctionCandidate {
+            name: function.name.clone(),
+            selector: function.selector.clone(),
+            score: score_mint_function(function),
+            payable: function.payable,
+        })
+        .collect();
+    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.score));
+    candidates
+}
+
+pub fn compute_confidence(report: &DetectionReport) -> Confidence {
+    let mut score = 0;
+    if !report.contracts_found.is_empty() {
+        score += 30;
+    }
+    if report.abi.is_some() {
+        score += 30;
+    }
+    if report
+        .mint_function
+        .as_ref()
+        .is_some_and(|function| function.score >= 150)
+    {
+        score += 20;
+    }
+    if report.price_wei.is_some() {
+        score += 10;
+    }
+
+    match score {
+        0..=49 => Confidence::Low,
+        50..=79 => Confidence::Medium,
+        _ => Confidence::High,
+    }
+}
+
+impl MockDetectionService {
+    pub fn mock() -> Self {
+        Self::new(MockContractResolver, MockAbiResolver)
+    }
+}
+
+impl<R, A> DetectionService<R, A>
+where
+    R: ContractResolver,
+    A: AbiResolver,
+{
+    pub fn new(contract_resolver: R, abi_resolver: A) -> Self {
+        Self {
+            contract_resolver,
+            abi_resolver,
+        }
+    }
+
+    pub async fn analyze(&self, request: DetectionRequest) -> anyhow::Result<DetectionReport> {
+        let started_at = Instant::now();
+        let url_kind = classify_url(&request.url);
+        let contracts_found = self.contract_resolver.resolve_contracts(&url_kind).await?;
+        let selected_contract = contracts_found
+            .first()
+            .map(|contract| contract.address.clone());
+        let abi = match selected_contract.as_deref() {
+            Some(address) => Some(
+                self.abi_resolver
+                    .resolve_abi(address, request.chain_id)
+                    .await?,
+            ),
+            None => None,
+        };
+        let mint_function = abi
+            .as_ref()
+            .and_then(|resolved| rank_mint_functions(resolved).into_iter().next());
+        let mut warnings = Vec::new();
+        if matches!(url_kind, UrlKind::Unknown) {
+            warnings.push("input could not be classified".to_string());
+        }
+        if selected_contract.is_none() {
+            warnings.push("no contract candidates found".to_string());
+        }
+        if mint_function.is_none() {
+            warnings.push("no mint function candidate found".to_string());
+        }
+
+        let mut report = DetectionReport {
+            url: request.url,
+            url_kind,
+            contracts_found,
+            selected_contract,
+            abi,
+            mint_function,
+            price_wei: Some("0".to_string()),
+            max_per_tx: Some(1),
+            trigger: TriggerSpec::Manual,
+            confidence: Confidence::Low,
+            warnings,
+            elapsed_ms: started_at.elapsed().as_millis() as u64,
+        };
+        report.confidence = compute_confidence(&report);
+        Ok(report)
+    }
+}
+
+#[async_trait]
+impl ContractResolver for MockContractResolver {
+    async fn resolve_contracts(&self, kind: &UrlKind) -> anyhow::Result<Vec<CandidateContract>> {
+        let score = match kind {
+            UrlKind::OpenSeaDrop { .. } => 95,
+            UrlKind::OpenSeaCollection { .. } => 90,
+            UrlKind::EtherscanContract { .. } | UrlKind::DirectContract { .. } => 100,
+            UrlKind::CustomSite { .. } => 60,
+            UrlKind::Unknown => return Ok(Vec::new()),
+        };
+        Ok(vec![CandidateContract {
+            address: MOCK_CONTRACT.to_string(),
+            score,
+            verified: true,
+            source: "mock".to_string(),
+        }])
+    }
+}
+
+#[async_trait]
+impl AbiResolver for MockAbiResolver {
+    async fn resolve_abi(&self, _address: &str, _chain_id: u64) -> anyhow::Result<ResolvedAbi> {
+        Ok(ResolvedAbi {
+            source: "Mock".to_string(),
+            functions: vec![
+                FunctionDescriptor {
+                    name: "mint".to_string(),
+                    selector: "0x1249c58b".to_string(),
+                    inputs: vec!["uint256".to_string()],
+                    payable: true,
+                    visibility: "external".to_string(),
+                },
+                FunctionDescriptor {
+                    name: "publicMint".to_string(),
+                    selector: "0x9a5d77a6".to_string(),
+                    inputs: vec!["uint256".to_string(), "bytes32[]".to_string()],
+                    payable: true,
+                    visibility: "external".to_string(),
+                },
+                FunctionDescriptor {
+                    name: "ownerMint".to_string(),
+                    selector: "0x1f7fdffa".to_string(),
+                    inputs: vec!["uint256".to_string()],
+                    payable: false,
+                    visibility: "public".to_string(),
+                },
+            ],
+            is_proxy: false,
+            implementation: None,
+        })
+    }
+}
+
+fn is_contract_address(value: &str) -> bool {
+    value.len() == 42
+        && value.starts_with("0x")
+        && value[2..].chars().all(|c| c.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_opensea_collection_url() {
+        assert_eq!(
+            classify_url("https://opensea.io/collection/example-drop"),
+            UrlKind::OpenSeaCollection {
+                slug: "example-drop".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn classifies_etherscan_contract_url() {
+        assert_eq!(
+            classify_url("https://etherscan.io/address/0x0000000000000000000000000000000000000000"),
+            UrlKind::EtherscanContract {
+                address: MOCK_CONTRACT.to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn classifies_direct_contract_address() {
+        assert_eq!(
+            classify_url(MOCK_CONTRACT),
+            UrlKind::DirectContract {
+                address: MOCK_CONTRACT.to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn mint_payable_uint256_beats_owner_mint() {
+        let mint = FunctionDescriptor {
+            name: "mint".to_string(),
+            selector: "0x1249c58b".to_string(),
+            inputs: vec!["uint256".to_string()],
+            payable: true,
+            visibility: "external".to_string(),
+        };
+        let owner = FunctionDescriptor {
+            name: "ownerMint".to_string(),
+            selector: "0x1f7fdffa".to_string(),
+            inputs: vec!["uint256".to_string()],
+            payable: false,
+            visibility: "public".to_string(),
+        };
+
+        assert!(score_mint_function(&mint) > score_mint_function(&owner));
+    }
+
+    #[tokio::test]
+    async fn unknown_input_returns_low_confidence_with_warning() {
+        let service = MockDetectionService::mock();
+        let report = service
+            .analyze(DetectionRequest {
+                url: "not a url".to_string(),
+                chain_id: 1,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(report.confidence, Confidence::Low);
+        assert!(report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("classified")));
+    }
+
+    #[tokio::test]
+    async fn opensea_collection_returns_high_confidence_with_selected_contract() {
+        let service = MockDetectionService::mock();
+        let report = service
+            .analyze(DetectionRequest {
+                url: "https://opensea.io/collection/example-drop".to_string(),
+                chain_id: 1,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(report.confidence, Confidence::High);
+        assert_eq!(report.selected_contract, Some(MOCK_CONTRACT.to_string()));
+    }
+}
