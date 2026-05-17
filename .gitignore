@@ -7,6 +7,7 @@
 /frontend/.next/
 /frontend/out/
 /frontend/dist/
+/frontend/tsconfig.tsbuildinfo
 
 # Environment / secrets
 .env
