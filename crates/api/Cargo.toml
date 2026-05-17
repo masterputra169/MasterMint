@@ -11,6 +11,7 @@ detection = { path = "../detection" }
 rpc = { path = "../rpc" }
 serde = { workspace = true }
 tokio = { workspace = true }
+tower-http = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

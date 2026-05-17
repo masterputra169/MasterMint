@@ -8,6 +8,8 @@
 /frontend/out/
 /frontend/dist/
 /frontend/tsconfig.tsbuildinfo
+/frontend/playwright-report/
+/frontend/test-results/
 
 # Environment / secrets
 .env

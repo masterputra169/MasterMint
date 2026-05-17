@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use axum::{
     extract::State,
-    http::StatusCode,
+    http::{header, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 use detection::{DetectionRequest, MockDetectionService};
 use rpc::RpcManager;
 use serde::Serialize;
+use tower_http::cors::CorsLayer;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -40,10 +41,16 @@ pub struct ErrorResponse {
 }
 
 pub fn app(state: AppState) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(HeaderValue::from_static("http://localhost:3000"))
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([header::CONTENT_TYPE]);
+
     Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/system/info", get(system_info))
         .route("/api/v1/detection/analyze", post(analyze_detection))
+        .layer(cors)
         .with_state(Arc::new(state))
 }
 
@@ -101,7 +108,10 @@ async fn analyze_detection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{body::Body, http::Request};
+    use axum::{
+        body::Body,
+        http::{header, Method, Request},
+    };
     use tower::ServiceExt;
 
     fn test_state() -> AppState {
@@ -165,5 +175,28 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_allows_frontend_origin() {
+        let response = app(test_state())
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/api/v1/detection/analyze")
+                    .header(header::ORIGIN, "http://localhost:3000")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "content-type")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            Some(&"http://localhost:3000".parse().unwrap())
+        );
     }
 }
