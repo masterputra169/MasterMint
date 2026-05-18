@@ -8,15 +8,19 @@ use axum::{
     Json, Router,
 };
 use chrono::{DateTime, Utc};
-use detection::{DetectionRequest, MockDetectionService};
+use detection::{AbiResolver, ContractResolver, DetectionRequest, DetectionService};
 use rpc::RpcManager;
 use serde::Serialize;
 use tower_http::cors::CorsLayer;
 
 #[derive(Clone)]
-pub struct AppState {
+pub struct AppState<R, A>
+where
+    R: ContractResolver,
+    A: AbiResolver,
+{
     pub rpc: RpcManager,
-    pub detection: MockDetectionService,
+    pub detection: DetectionService<R, A>,
     pub started_at: DateTime<Utc>,
     pub chain_id: u64,
     pub mode: String,
@@ -40,7 +44,11 @@ pub struct ErrorResponse {
     pub error: String,
 }
 
-pub fn app(state: AppState) -> Router {
+pub fn app<R, A>(state: AppState<R, A>) -> Router
+where
+    R: ContractResolver + 'static,
+    A: AbiResolver + 'static,
+{
     let cors = CorsLayer::new()
         .allow_origin(HeaderValue::from_static("http://localhost:3000"))
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
@@ -60,7 +68,11 @@ async fn health() -> Json<HealthResponse> {
     })
 }
 
-async fn system_info(State(state): State<Arc<AppState>>) -> Response {
+async fn system_info<R, A>(State(state): State<Arc<AppState<R, A>>>) -> Response
+where
+    R: ContractResolver,
+    A: AbiResolver,
+{
     match state.rpc.current_block().await {
         Ok(current_block) => Json(SystemInfoResponse {
             current_block,
@@ -79,10 +91,14 @@ async fn system_info(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
-async fn analyze_detection(
-    State(state): State<Arc<AppState>>,
+async fn analyze_detection<R, A>(
+    State(state): State<Arc<AppState<R, A>>>,
     Json(request): Json<DetectionRequest>,
-) -> Response {
+) -> Response
+where
+    R: ContractResolver,
+    A: AbiResolver,
+{
     if request.url.trim().is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -112,12 +128,13 @@ mod tests {
         body::Body,
         http::{header, Method, Request},
     };
+    use detection::{MockAbiResolver, MockContractResolver};
     use tower::ServiceExt;
 
-    fn test_state() -> AppState {
+    fn test_state() -> AppState<MockContractResolver, MockAbiResolver> {
         AppState {
             rpc: RpcManager::mock(21_000_000),
-            detection: MockDetectionService::mock(),
+            detection: DetectionService::new(MockContractResolver, MockAbiResolver),
             started_at: Utc::now(),
             chain_id: 11155111,
             mode: "mock".to_string(),

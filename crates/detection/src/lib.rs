@@ -1,6 +1,9 @@
 use std::time::Instant;
 
+use anyhow::Context;
 use async_trait::async_trait;
+use serde::Deserialize;
+use sha3::{Digest, Keccak256};
 
 const MOCK_CONTRACT: &str = "0x0000000000000000000000000000000000000000";
 
@@ -98,6 +101,68 @@ pub struct MockContractResolver;
 
 #[derive(Debug, Clone, Default)]
 pub struct MockAbiResolver;
+
+#[derive(Debug, Clone, Default)]
+pub struct DirectContractResolver;
+
+#[derive(Debug, Deserialize)]
+struct EtherscanAbiEntry {
+    #[serde(rename = "type")]
+    entry_type: String,
+    name: Option<String>,
+    inputs: Option<Vec<EtherscanAbiInput>>,
+    #[serde(rename = "stateMutability")]
+    state_mutability: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EtherscanAbiInput {
+    #[serde(rename = "type")]
+    input_type: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct EtherscanAbiResponse {
+    status: String,
+    message: String,
+    result: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SourcifyMetadataResponse {
+    output: SourcifyOutput,
+}
+
+#[derive(Debug, Deserialize)]
+struct SourcifyOutput {
+    abi: Vec<EtherscanAbiEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SourcifyAbiResolver {
+    base_url: url::Url,
+    client: reqwest::Client,
+}
+
+#[derive(Debug, Clone)]
+pub struct EtherscanAbiResolver {
+    api_key: String,
+    base_url: url::Url,
+    client: reqwest::Client,
+}
+
+#[derive(Debug, Clone)]
+pub struct BlockscoutAbiResolver {
+    base_url: url::Url,
+    client: reqwest::Client,
+}
+
+#[derive(Debug, Clone)]
+pub struct EconomicalAbiResolver {
+    sourcify: SourcifyAbiResolver,
+    etherscan: Option<EtherscanAbiResolver>,
+    blockscout: Option<BlockscoutAbiResolver>,
+}
 
 #[derive(Debug, Clone)]
 pub struct DetectionService<R, A> {
@@ -230,6 +295,52 @@ impl MockDetectionService {
     }
 }
 
+impl SourcifyAbiResolver {
+    pub fn new(base_url: impl AsRef<str>) -> anyhow::Result<Self> {
+        let base_url = url::Url::parse(base_url.as_ref()).context("invalid Sourcify base URL")?;
+        Ok(Self {
+            base_url,
+            client: reqwest::Client::new(),
+        })
+    }
+}
+
+impl EtherscanAbiResolver {
+    pub fn new(api_key: impl Into<String>, base_url: impl AsRef<str>) -> anyhow::Result<Self> {
+        let api_key = api_key.into();
+        let base_url = url::Url::parse(base_url.as_ref()).context("invalid Etherscan base URL")?;
+        Ok(Self {
+            api_key,
+            base_url,
+            client: reqwest::Client::new(),
+        })
+    }
+}
+
+impl BlockscoutAbiResolver {
+    pub fn new(base_url: impl AsRef<str>) -> anyhow::Result<Self> {
+        let base_url = url::Url::parse(base_url.as_ref()).context("invalid Blockscout base URL")?;
+        Ok(Self {
+            base_url,
+            client: reqwest::Client::new(),
+        })
+    }
+}
+
+impl EconomicalAbiResolver {
+    pub fn new(
+        sourcify: SourcifyAbiResolver,
+        etherscan: Option<EtherscanAbiResolver>,
+        blockscout: Option<BlockscoutAbiResolver>,
+    ) -> Self {
+        Self {
+            sourcify,
+            etherscan,
+            blockscout,
+        }
+    }
+}
+
 impl<R, A> DetectionService<R, A>
 where
     R: ContractResolver,
@@ -310,6 +421,27 @@ impl ContractResolver for MockContractResolver {
 }
 
 #[async_trait]
+impl ContractResolver for DirectContractResolver {
+    async fn resolve_contracts(&self, kind: &UrlKind) -> anyhow::Result<Vec<CandidateContract>> {
+        match kind {
+            UrlKind::DirectContract { address } => Ok(vec![CandidateContract {
+                address: address.clone(),
+                score: 100,
+                verified: false,
+                source: "direct".to_string(),
+            }]),
+            UrlKind::EtherscanContract { address } => Ok(vec![CandidateContract {
+                address: address.clone(),
+                score: 100,
+                verified: true,
+                source: "etherscan".to_string(),
+            }]),
+            _ => Ok(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
 impl AbiResolver for MockAbiResolver {
     async fn resolve_abi(&self, _address: &str, _chain_id: u64) -> anyhow::Result<ResolvedAbi> {
         Ok(ResolvedAbi {
@@ -343,6 +475,172 @@ impl AbiResolver for MockAbiResolver {
     }
 }
 
+#[async_trait]
+impl AbiResolver for SourcifyAbiResolver {
+    async fn resolve_abi(&self, address: &str, chain_id: u64) -> anyhow::Result<ResolvedAbi> {
+        let response = self
+            .client
+            .get(
+                self.base_url
+                    .join(&format!("/server/v2/contract/{chain_id}/{address}"))?,
+            )
+            .send()
+            .await
+            .context("failed to call Sourcify metadata API")?
+            .error_for_status()
+            .context("Sourcify metadata API returned HTTP error")?
+            .json::<SourcifyMetadataResponse>()
+            .await
+            .context("failed to decode Sourcify metadata response")?;
+
+        Ok(ResolvedAbi {
+            source: "SourcifyVerified".to_string(),
+            functions: abi_entries_to_functions(response.output.abi),
+            is_proxy: false,
+            implementation: None,
+        })
+    }
+}
+
+#[async_trait]
+impl AbiResolver for EtherscanAbiResolver {
+    async fn resolve_abi(&self, address: &str, chain_id: u64) -> anyhow::Result<ResolvedAbi> {
+        let response = self
+            .client
+            .get(self.base_url.clone())
+            .query(&[
+                ("chainid", chain_id.to_string()),
+                ("module", "contract".to_string()),
+                ("action", "getabi".to_string()),
+                ("address", address.to_string()),
+                ("apikey", self.api_key.clone()),
+            ])
+            .send()
+            .await
+            .context("failed to call Etherscan ABI API")?
+            .error_for_status()
+            .context("Etherscan ABI API returned HTTP error")?
+            .json::<EtherscanAbiResponse>()
+            .await
+            .context("failed to decode Etherscan ABI API response")?;
+
+        if response.status != "1" {
+            anyhow::bail!(
+                "Etherscan ABI lookup failed: {}: {}",
+                response.message,
+                response.result
+            );
+        }
+
+        Ok(ResolvedAbi {
+            source: "EtherscanVerified".to_string(),
+            functions: parse_etherscan_abi(&response.result)?,
+            is_proxy: false,
+            implementation: None,
+        })
+    }
+}
+
+#[async_trait]
+impl AbiResolver for BlockscoutAbiResolver {
+    async fn resolve_abi(&self, address: &str, _chain_id: u64) -> anyhow::Result<ResolvedAbi> {
+        let response = self
+            .client
+            .get(self.base_url.clone())
+            .query(&[
+                ("module", "contract".to_string()),
+                ("action", "getabi".to_string()),
+                ("address", address.to_string()),
+            ])
+            .send()
+            .await
+            .context("failed to call Blockscout ABI API")?
+            .error_for_status()
+            .context("Blockscout ABI API returned HTTP error")?
+            .json::<EtherscanAbiResponse>()
+            .await
+            .context("failed to decode Blockscout ABI API response")?;
+
+        if response.status != "1" {
+            anyhow::bail!(
+                "Blockscout ABI lookup failed: {}: {}",
+                response.message,
+                response.result
+            );
+        }
+
+        Ok(ResolvedAbi {
+            source: "BlockscoutVerified".to_string(),
+            functions: parse_etherscan_abi(&response.result)?,
+            is_proxy: false,
+            implementation: None,
+        })
+    }
+}
+
+#[async_trait]
+impl AbiResolver for EconomicalAbiResolver {
+    async fn resolve_abi(&self, address: &str, chain_id: u64) -> anyhow::Result<ResolvedAbi> {
+        let mut last_error = match self.sourcify.resolve_abi(address, chain_id).await {
+            Ok(abi) => return Ok(abi),
+            Err(error) => error,
+        };
+
+        if let Some(etherscan) = &self.etherscan {
+            match etherscan.resolve_abi(address, chain_id).await {
+                Ok(abi) => return Ok(abi),
+                Err(error) => last_error = error,
+            }
+        }
+
+        if let Some(blockscout) = &self.blockscout {
+            match blockscout.resolve_abi(address, chain_id).await {
+                Ok(abi) => return Ok(abi),
+                Err(error) => last_error = error,
+            }
+        }
+
+        Err(last_error).context("all economical ABI providers failed")
+    }
+}
+
+pub fn parse_etherscan_abi(abi_json: &str) -> anyhow::Result<Vec<FunctionDescriptor>> {
+    let entries: Vec<EtherscanAbiEntry> =
+        serde_json::from_str(abi_json).context("failed to parse Etherscan ABI JSON")?;
+
+    Ok(abi_entries_to_functions(entries))
+}
+
+fn abi_entries_to_functions(entries: Vec<EtherscanAbiEntry>) -> Vec<FunctionDescriptor> {
+    entries
+        .into_iter()
+        .filter(|entry| entry.entry_type == "function")
+        .filter_map(|entry| {
+            let name = entry.name?;
+            let inputs: Vec<String> = entry
+                .inputs
+                .unwrap_or_default()
+                .into_iter()
+                .map(|input| input.input_type)
+                .collect();
+            let payable = entry.state_mutability.as_deref() == Some("payable");
+            Some(FunctionDescriptor {
+                selector: function_selector(&name, &inputs),
+                name,
+                inputs,
+                payable,
+                visibility: "external".to_string(),
+            })
+        })
+        .collect()
+}
+
+pub fn function_selector(name: &str, inputs: &[String]) -> String {
+    let signature = format!("{}({})", name, inputs.join(","));
+    let hash = Keccak256::digest(signature.as_bytes());
+    format!("0x{}", hex::encode(&hash[..4]))
+}
+
 fn is_contract_address(value: &str) -> bool {
     value.len() == 42
         && value.starts_with("0x")
@@ -352,6 +650,7 @@ fn is_contract_address(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use httpmock::{Method::GET, MockServer};
 
     #[test]
     fn classifies_opensea_collection_url() {
@@ -401,6 +700,361 @@ mod tests {
         };
 
         assert!(score_mint_function(&mint) > score_mint_function(&owner));
+    }
+
+    #[test]
+    fn computes_selector_for_mint_uint256() {
+        assert_eq!(
+            function_selector("mint", &["uint256".to_string()]),
+            "0xa0712d68"
+        );
+    }
+
+    #[test]
+    fn computes_selector_for_public_mint_uint256() {
+        assert_eq!(
+            function_selector("publicMint", &["uint256".to_string()]),
+            "0x2db11544"
+        );
+    }
+
+    #[test]
+    fn parses_etherscan_function_entries_into_descriptors() {
+        let abi = r#"
+    [
+      {
+        "type": "function",
+        "name": "mint",
+        "stateMutability": "payable",
+        "inputs": [
+          { "name": "quantity", "type": "uint256" }
+        ]
+      },
+      {
+        "type": "function",
+        "name": "tokenURI",
+        "stateMutability": "view",
+        "inputs": [
+          { "name": "tokenId", "type": "uint256" }
+        ]
+      },
+      {
+        "type": "event",
+        "name": "Transfer",
+        "inputs": []
+      }
+    ]
+    "#;
+
+        let functions = parse_etherscan_abi(abi).unwrap();
+
+        assert_eq!(
+            functions,
+            vec![
+                FunctionDescriptor {
+                    name: "mint".to_string(),
+                    selector: "0xa0712d68".to_string(),
+                    inputs: vec!["uint256".to_string()],
+                    payable: true,
+                    visibility: "external".to_string(),
+                },
+                FunctionDescriptor {
+                    name: "tokenURI".to_string(),
+                    selector: "0xc87b56dd".to_string(),
+                    inputs: vec!["uint256".to_string()],
+                    payable: false,
+                    visibility: "external".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_etherscan_abi_rejects_invalid_json() {
+        let error = parse_etherscan_abi("not json").unwrap_err();
+
+        assert!(error
+            .to_string()
+            .contains("failed to parse Etherscan ABI JSON"));
+    }
+
+    #[tokio::test]
+    async fn sourcify_abi_resolver_fetches_metadata_abi() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(GET)
+                .path(format!("/server/v2/contract/1/{MOCK_CONTRACT}"));
+            then.status(200).json_body(serde_json::json!({
+                "output": {
+                    "abi": [
+                        {"type":"function","name":"mint","stateMutability":"payable","inputs":[{"type":"uint256"}]}
+                    ]
+                }
+            }));
+        });
+        let resolver = SourcifyAbiResolver::new(server.base_url()).unwrap();
+
+        let abi = resolver.resolve_abi(MOCK_CONTRACT, 1).await.unwrap();
+
+        mock.assert();
+        assert_eq!(abi.source, "SourcifyVerified");
+        assert_eq!(abi.functions[0].selector, "0xa0712d68");
+    }
+
+    #[tokio::test]
+    async fn blockscout_abi_resolver_fetches_getabi_result() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(GET)
+                .path("/")
+                .query_param("module", "contract")
+                .query_param("action", "getabi")
+                .query_param("address", MOCK_CONTRACT);
+            then.status(200).json_body(serde_json::json!({
+                "status": "1",
+                "message": "OK",
+                "result": "[{\"type\":\"function\",\"name\":\"mint\",\"stateMutability\":\"payable\",\"inputs\":[{\"type\":\"uint256\"}]}]"
+            }));
+        });
+        let resolver = BlockscoutAbiResolver::new(server.base_url()).unwrap();
+
+        let abi = resolver.resolve_abi(MOCK_CONTRACT, 1).await.unwrap();
+
+        mock.assert();
+        assert_eq!(abi.source, "BlockscoutVerified");
+        assert_eq!(abi.functions[0].selector, "0xa0712d68");
+    }
+
+    #[tokio::test]
+    async fn economical_abi_resolver_uses_sourcify_before_etherscan() {
+        let sourcify = MockServer::start();
+        let sourcify_mock = sourcify.mock(|when, then| {
+            when.method(GET)
+                .path(format!("/server/v2/contract/1/{MOCK_CONTRACT}"));
+            then.status(200).json_body(serde_json::json!({
+                "output": {
+                    "abi": [
+                        {"type":"function","name":"mint","stateMutability":"payable","inputs":[{"type":"uint256"}]}
+                    ]
+                }
+            }));
+        });
+        let etherscan = MockServer::start();
+        let etherscan_mock = etherscan.mock(|when, then| {
+            when.method(GET).path("/");
+            then.status(200).json_body(serde_json::json!({
+                "status": "1",
+                "message": "OK",
+                "result": "[]"
+            }));
+        });
+        let resolver = EconomicalAbiResolver::new(
+            SourcifyAbiResolver::new(sourcify.base_url()).unwrap(),
+            Some(EtherscanAbiResolver::new("test-key", etherscan.base_url()).unwrap()),
+            None,
+        );
+
+        let abi = resolver.resolve_abi(MOCK_CONTRACT, 1).await.unwrap();
+
+        sourcify_mock.assert();
+        etherscan_mock.assert_hits(0);
+        assert_eq!(abi.source, "SourcifyVerified");
+    }
+
+    #[tokio::test]
+    async fn economical_abi_resolver_falls_back_to_etherscan() {
+        let sourcify = MockServer::start();
+        sourcify.mock(|when, then| {
+            when.method(GET)
+                .path(format!("/server/v2/contract/1/{MOCK_CONTRACT}"));
+            then.status(404);
+        });
+        let etherscan = MockServer::start();
+        etherscan.mock(|when, then| {
+            when.method(GET).path("/");
+            then.status(200).json_body(serde_json::json!({
+                "status": "1",
+                "message": "OK",
+                "result": "[{\"type\":\"function\",\"name\":\"mint\",\"stateMutability\":\"payable\",\"inputs\":[{\"type\":\"uint256\"}]}]"
+            }));
+        });
+        let resolver = EconomicalAbiResolver::new(
+            SourcifyAbiResolver::new(sourcify.base_url()).unwrap(),
+            Some(EtherscanAbiResolver::new("test-key", etherscan.base_url()).unwrap()),
+            None,
+        );
+
+        let abi = resolver.resolve_abi(MOCK_CONTRACT, 1).await.unwrap();
+
+        assert_eq!(abi.source, "EtherscanVerified");
+    }
+
+    #[tokio::test]
+    async fn economical_abi_resolver_falls_back_to_blockscout() {
+        let sourcify = MockServer::start();
+        sourcify.mock(|when, then| {
+            when.method(GET)
+                .path(format!("/server/v2/contract/1/{MOCK_CONTRACT}"));
+            then.status(404);
+        });
+        let blockscout = MockServer::start();
+        blockscout.mock(|when, then| {
+            when.method(GET).path("/");
+            then.status(200).json_body(serde_json::json!({
+                "status": "1",
+                "message": "OK",
+                "result": "[{\"type\":\"function\",\"name\":\"mint\",\"stateMutability\":\"payable\",\"inputs\":[{\"type\":\"uint256\"}]}]"
+            }));
+        });
+        let resolver = EconomicalAbiResolver::new(
+            SourcifyAbiResolver::new(sourcify.base_url()).unwrap(),
+            None,
+            Some(BlockscoutAbiResolver::new(blockscout.base_url()).unwrap()),
+        );
+
+        let abi = resolver.resolve_abi(MOCK_CONTRACT, 1).await.unwrap();
+
+        assert_eq!(abi.source, "BlockscoutVerified");
+    }
+
+    #[tokio::test]
+    async fn etherscan_abi_resolver_fetches_verified_abi() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(GET)
+                .path("/")
+                .query_param("chainid", "1")
+                .query_param("module", "contract")
+                .query_param("action", "getabi")
+                .query_param("address", MOCK_CONTRACT)
+                .query_param("apikey", "test-key");
+            then.status(200).json_body(serde_json::json!({
+                "status": "1",
+                "message": "OK",
+                "result": "[{\"type\":\"function\",\"name\":\"mint\",\"stateMutability\":\"payable\",\"inputs\":[{\"type\":\"uint256\"}]}]"
+            }));
+        });
+        let resolver = EtherscanAbiResolver::new("test-key", server.base_url()).unwrap();
+
+        let abi = resolver.resolve_abi(MOCK_CONTRACT, 1).await.unwrap();
+
+        mock.assert();
+        assert_eq!(abi.source, "EtherscanVerified");
+        assert_eq!(abi.functions.len(), 1);
+        assert_eq!(abi.functions[0].name, "mint");
+        assert_eq!(abi.functions[0].selector, "0xa0712d68");
+        assert!(!abi.is_proxy);
+        assert_eq!(abi.implementation, None);
+    }
+
+    #[tokio::test]
+    async fn etherscan_abi_resolver_returns_context_for_unverified_contract() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/");
+            then.status(200).json_body(serde_json::json!({
+                "status": "0",
+                "message": "NOTOK",
+                "result": "Contract source code not verified"
+            }));
+        });
+        let resolver = EtherscanAbiResolver::new("test-key", server.base_url()).unwrap();
+
+        let error = resolver.resolve_abi(MOCK_CONTRACT, 1).await.unwrap_err();
+
+        assert!(error.to_string().contains("Etherscan ABI lookup failed"));
+        assert!(error
+            .to_string()
+            .contains("Contract source code not verified"));
+    }
+
+    #[tokio::test]
+    async fn real_detection_service_analyzes_direct_contract_with_etherscan_abi() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/");
+            then.status(200).json_body(serde_json::json!({
+                "status": "1",
+                "message": "OK",
+                "result": "[{\"type\":\"function\",\"name\":\"mint\",\"stateMutability\":\"payable\",\"inputs\":[{\"type\":\"uint256\"}]}]"
+            }));
+        });
+        let service = DetectionService::new(
+            DirectContractResolver,
+            EtherscanAbiResolver::new("test-key", server.base_url()).unwrap(),
+        );
+
+        let report = service
+            .analyze(DetectionRequest {
+                url: MOCK_CONTRACT.to_string(),
+                chain_id: 1,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(report.selected_contract, Some(MOCK_CONTRACT.to_string()));
+        assert_eq!(report.abi.as_ref().unwrap().source, "EtherscanVerified");
+        assert_eq!(report.mint_function.as_ref().unwrap().name, "mint");
+        assert_eq!(
+            report.mint_function.as_ref().unwrap().selector,
+            "0xa0712d68"
+        );
+        assert_eq!(report.confidence, Confidence::High);
+    }
+
+    #[tokio::test]
+    async fn direct_contract_resolver_trusts_direct_address() {
+        let resolver = DirectContractResolver;
+        let contracts = resolver
+            .resolve_contracts(&UrlKind::DirectContract {
+                address: MOCK_CONTRACT.to_string(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            contracts,
+            vec![CandidateContract {
+                address: MOCK_CONTRACT.to_string(),
+                score: 100,
+                verified: false,
+                source: "direct".to_string(),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_contract_resolver_marks_etherscan_address_as_verified_candidate() {
+        let resolver = DirectContractResolver;
+        let contracts = resolver
+            .resolve_contracts(&UrlKind::EtherscanContract {
+                address: MOCK_CONTRACT.to_string(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            contracts,
+            vec![CandidateContract {
+                address: MOCK_CONTRACT.to_string(),
+                score: 100,
+                verified: true,
+                source: "etherscan".to_string(),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_contract_resolver_does_not_mock_opensea_collection() {
+        let resolver = DirectContractResolver;
+        let contracts = resolver
+            .resolve_contracts(&UrlKind::OpenSeaCollection {
+                slug: "example-drop".to_string(),
+            })
+            .await
+            .unwrap();
+
+        assert!(contracts.is_empty());
     }
 
     #[tokio::test]

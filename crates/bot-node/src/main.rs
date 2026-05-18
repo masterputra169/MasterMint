@@ -3,7 +3,10 @@ use std::{env, net::SocketAddr, time::Duration};
 use anyhow::{bail, Context};
 use api::{app, AppState};
 use chrono::Utc;
-use detection::MockDetectionService;
+use detection::{
+    BlockscoutAbiResolver, DetectionService, DirectContractResolver, EconomicalAbiResolver,
+    EtherscanAbiResolver, MockAbiResolver, MockContractResolver, SourcifyAbiResolver,
+};
 use rpc::RpcManager;
 use tokio::time::interval;
 use tracing::{error, info};
@@ -15,6 +18,10 @@ struct Config {
     chain_id: u64,
     rpc_mode: String,
     mock_start_block: u64,
+    etherscan_api_key: Option<String>,
+    etherscan_api_base_url: String,
+    sourcify_api_base_url: String,
+    blockscout_api_base_url: Option<String>,
 }
 
 impl Config {
@@ -34,6 +41,17 @@ impl Config {
                 .unwrap_or_else(|_| "21000000".to_string())
                 .parse()
                 .context("MOCK_START_BLOCK must be a valid u64")?,
+            etherscan_api_key: env::var("ETHERSCAN_API_KEY")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .filter(|value| !value.contains("replace_with")),
+            etherscan_api_base_url: env::var("ETHERSCAN_API_BASE_URL")
+                .unwrap_or_else(|_| "https://api.etherscan.io/v2/api".to_string()),
+            sourcify_api_base_url: env::var("SOURCIFY_API_BASE_URL")
+                .unwrap_or_else(|_| "https://sourcify.dev".to_string()),
+            blockscout_api_base_url: env::var("BLOCKSCOUT_API_BASE_URL")
+                .ok()
+                .filter(|value| !value.trim().is_empty()),
         })
     }
 }
@@ -44,19 +62,9 @@ async fn main() -> anyhow::Result<()> {
 
     let config = Config::from_env()?;
     let rpc = match config.rpc_mode.as_str() {
-        "mock" => RpcManager::mock(config.mock_start_block),
+        "mock" | "real-detection" => RpcManager::mock(config.mock_start_block),
         mode => bail!("RPC_MODE={mode} is not supported in Phase 1"),
     };
-
-    let state = AppState {
-        rpc: rpc.clone(),
-        detection: MockDetectionService::mock(),
-        started_at: Utc::now(),
-        chain_id: config.chain_id,
-        mode: config.rpc_mode.clone(),
-    };
-
-    tokio::spawn(block_reporter(rpc));
 
     let addr: SocketAddr = format!("{}:{}", config.api_host, config.api_port)
         .parse()
@@ -66,9 +74,45 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| format!("failed to bind API server on {addr}"))?;
 
     info!(%addr, "MasterMint API server starting");
-    axum::serve(listener, app(state))
-        .await
-        .context("API server failed")?;
+
+    if config.rpc_mode == "real-detection" {
+        let resolver = EconomicalAbiResolver::new(
+            SourcifyAbiResolver::new(&config.sourcify_api_base_url)?,
+            config
+                .etherscan_api_key
+                .clone()
+                .map(|api_key| EtherscanAbiResolver::new(api_key, &config.etherscan_api_base_url))
+                .transpose()?,
+            config
+                .blockscout_api_base_url
+                .clone()
+                .map(BlockscoutAbiResolver::new)
+                .transpose()?,
+        );
+        let state = AppState {
+            rpc: rpc.clone(),
+            detection: DetectionService::new(DirectContractResolver, resolver),
+            started_at: Utc::now(),
+            chain_id: config.chain_id,
+            mode: "mock+economical-abi".to_string(),
+        };
+        tokio::spawn(block_reporter(rpc));
+        axum::serve(listener, app(state))
+            .await
+            .context("API server failed")?;
+    } else {
+        let state = AppState {
+            rpc: rpc.clone(),
+            detection: DetectionService::new(MockContractResolver, MockAbiResolver),
+            started_at: Utc::now(),
+            chain_id: config.chain_id,
+            mode: config.rpc_mode.clone(),
+        };
+        tokio::spawn(block_reporter(rpc));
+        axum::serve(listener, app(state))
+            .await
+            .context("API server failed")?;
+    }
 
     Ok(())
 }
