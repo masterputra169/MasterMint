@@ -532,7 +532,7 @@ where
                             start_time: detection.sale.start_time,
                             end_time: detection.sale.end_time,
                             max_per_wallet: detection.sale.max_per_wallet,
-                            max_per_tx: detection.sale.max_per_wallet,
+                            max_per_tx: None,
                         });
                         mint_target = Some(MintTargetCandidate {
                             platform: detection.target.platform,
@@ -580,6 +580,35 @@ where
                         tracing::warn!(error = %error, "seadrop adapter failed");
                         warnings.push("SeaDrop adapter failed".to_string());
                     }
+                }
+            }
+
+            match platforms::generic::detect_generic_sale(address, resolved_abi, &self.chain).await
+            {
+                Ok(generic) => {
+                    if price_wei.is_none() {
+                        price_wei = generic.price_wei;
+                    }
+                    if max_per_tx.is_none() {
+                        max_per_tx = generic.max_per_tx;
+                    }
+                    if let Some(probed_sale) = generic.sale_state {
+                        sale_state = Some(match sale_state.take() {
+                            Some(existing) => SaleState {
+                                active: existing.active.or(probed_sale.active),
+                                start_time: existing.start_time.or(probed_sale.start_time),
+                                end_time: existing.end_time.or(probed_sale.end_time),
+                                max_per_wallet: existing
+                                    .max_per_wallet
+                                    .or(probed_sale.max_per_wallet),
+                                max_per_tx: existing.max_per_tx.or(probed_sale.max_per_tx),
+                            },
+                            None => probed_sale,
+                        });
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "generic sale probe failed");
                 }
             }
         }
@@ -1756,5 +1785,135 @@ mod tests {
         .unwrap();
 
         assert!(detection.is_none());
+    }
+
+    fn generic_mint_abi() -> ResolvedAbi {
+        ResolvedAbi {
+            source: "EtherscanVerified".to_string(),
+            functions: vec![
+                FunctionDescriptor {
+                    name: "mint".to_string(),
+                    selector: "0xa0712d68".to_string(),
+                    inputs: vec!["uint256".to_string()],
+                    payable: true,
+                    visibility: "external".to_string(),
+                },
+                FunctionDescriptor {
+                    name: "mintPrice".to_string(),
+                    selector: function_selector("mintPrice", &[]),
+                    inputs: vec![],
+                    payable: false,
+                    visibility: "external".to_string(),
+                },
+                FunctionDescriptor {
+                    name: "maxMintAmountPerTx".to_string(),
+                    selector: function_selector("maxMintAmountPerTx", &[]),
+                    inputs: vec![],
+                    payable: false,
+                    visibility: "external".to_string(),
+                },
+                FunctionDescriptor {
+                    name: "saleIsActive".to_string(),
+                    selector: function_selector("saleIsActive", &[]),
+                    inputs: vec![],
+                    payable: false,
+                    visibility: "external".to_string(),
+                },
+            ],
+            is_proxy: false,
+            implementation: None,
+        }
+    }
+
+    fn encoded_uint(value: u128) -> String {
+        format!("0x{value:064x}")
+    }
+
+    fn encoded_bool(value: bool) -> String {
+        encoded_uint(u128::from(value))
+    }
+
+    #[tokio::test]
+    async fn generic_sale_probe_reads_price_max_and_active() {
+        use rpc::MockChainReadProvider;
+
+        let contract = "0x0000000000000000000000000000000000000000";
+        let chain = MockChainReadProvider::new();
+        chain.expect_call(
+            contract,
+            function_selector("mintPrice", &[]),
+            encoded_uint(42),
+        );
+        chain.expect_call(
+            contract,
+            function_selector("maxMintAmountPerTx", &[]),
+            encoded_uint(3),
+        );
+        chain.expect_call(
+            contract,
+            function_selector("saleIsActive", &[]),
+            encoded_bool(true),
+        );
+
+        let detection =
+            crate::platforms::generic::detect_generic_sale(contract, &generic_mint_abi(), &chain)
+                .await
+                .unwrap();
+
+        assert_eq!(detection.price_wei.as_deref(), Some("42"));
+        assert_eq!(detection.max_per_tx, Some(3));
+        assert_eq!(
+            detection.sale_state.as_ref().and_then(|sale| sale.active),
+            Some(true)
+        );
+    }
+
+    #[derive(Clone)]
+    struct GenericAbiResolver;
+
+    #[async_trait]
+    impl AbiResolver for GenericAbiResolver {
+        async fn resolve_abi(&self, _address: &str, _chain_id: u64) -> anyhow::Result<ResolvedAbi> {
+            Ok(generic_mint_abi())
+        }
+    }
+
+    #[tokio::test]
+    async fn analyze_populates_generic_sale_fields() {
+        use rpc::MockChainReadProvider;
+
+        let chain = MockChainReadProvider::new();
+        chain.expect_call(
+            MOCK_CONTRACT,
+            function_selector("mintPrice", &[]),
+            encoded_uint(42),
+        );
+        chain.expect_call(
+            MOCK_CONTRACT,
+            function_selector("maxMintAmountPerTx", &[]),
+            encoded_uint(3),
+        );
+        chain.expect_call(
+            MOCK_CONTRACT,
+            function_selector("saleIsActive", &[]),
+            encoded_bool(true),
+        );
+        let service =
+            DetectionService::new_with_chain(MockContractResolver, GenericAbiResolver, chain);
+
+        let report = service
+            .analyze(DetectionRequest {
+                url: MOCK_CONTRACT.to_string(),
+                chain_id: 11155111,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(report.price_wei.as_deref(), Some("42"));
+        assert_eq!(report.max_per_tx, Some(3));
+        assert_eq!(
+            report.sale_state.as_ref().and_then(|sale| sale.active),
+            Some(true)
+        );
     }
 }
