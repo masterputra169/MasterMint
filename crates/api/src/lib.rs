@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     extract::State,
@@ -11,16 +11,21 @@ use chrono::{DateTime, Utc};
 use detection::{AbiResolver, ContractResolver, DetectionRequest, DetectionService};
 use rpc::RpcManager;
 use serde::Serialize;
+use store::DetectionCache;
 use tower_http::cors::CorsLayer;
 
+const DETECTION_CACHE_TTL: Duration = Duration::from_secs(600);
+
 #[derive(Clone)]
-pub struct AppState<R, A>
+pub struct AppState<R, A, C>
 where
     R: ContractResolver,
     A: AbiResolver,
+    C: DetectionCache,
 {
     pub rpc: RpcManager,
     pub detection: DetectionService<R, A>,
+    pub detection_cache: C,
     pub started_at: DateTime<Utc>,
     pub chain_id: u64,
     pub mode: String,
@@ -44,10 +49,11 @@ pub struct ErrorResponse {
     pub error: String,
 }
 
-pub fn app<R, A>(state: AppState<R, A>) -> Router
+pub fn app<R, A, C>(state: AppState<R, A, C>) -> Router
 where
     R: ContractResolver + 'static,
     A: AbiResolver + 'static,
+    C: DetectionCache + 'static,
 {
     let cors = CorsLayer::new()
         .allow_origin(HeaderValue::from_static("http://localhost:3000"))
@@ -68,10 +74,11 @@ async fn health() -> Json<HealthResponse> {
     })
 }
 
-async fn system_info<R, A>(State(state): State<Arc<AppState<R, A>>>) -> Response
+async fn system_info<R, A, C>(State(state): State<Arc<AppState<R, A, C>>>) -> Response
 where
     R: ContractResolver,
     A: AbiResolver,
+    C: DetectionCache,
 {
     match state.rpc.current_block().await {
         Ok(current_block) => Json(SystemInfoResponse {
@@ -81,23 +88,27 @@ where
             mode: state.mode.clone(),
         })
         .into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: error.to_string(),
-            }),
-        )
-            .into_response(),
+        Err(error) => {
+            tracing::error!(error = %error, "system_info rpc failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "RPC_UNAVAILABLE".to_string(),
+                }),
+            )
+                .into_response()
+        }
     }
 }
 
-async fn analyze_detection<R, A>(
-    State(state): State<Arc<AppState<R, A>>>,
+async fn analyze_detection<R, A, C>(
+    State(state): State<Arc<AppState<R, A, C>>>,
     Json(request): Json<DetectionRequest>,
 ) -> Response
 where
     R: ContractResolver,
     A: AbiResolver,
+    C: DetectionCache,
 {
     if request.url.trim().is_empty() {
         return (
@@ -109,15 +120,38 @@ where
             .into_response();
     }
 
+    let url = request.url.clone();
+    let chain_id = request.chain_id;
+
+    match state.detection_cache.get_report(&url, chain_id).await {
+        Ok(Some(cached)) => return Json(cached).into_response(),
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(error = %error, "detection cache read failed");
+        }
+    }
+
     match state.detection.analyze(request).await {
-        Ok(report) => Json(report).into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: error.to_string(),
-            }),
-        )
-            .into_response(),
+        Ok(report) => {
+            if let Err(error) = state
+                .detection_cache
+                .put_report(&url, chain_id, &report, DETECTION_CACHE_TTL)
+                .await
+            {
+                tracing::warn!(error = %error, "detection cache write failed");
+            }
+            Json(report).into_response()
+        }
+        Err(error) => {
+            tracing::error!(error = %error, "detection analyze failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "DETECTION_FAILED".to_string(),
+                }),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -129,12 +163,14 @@ mod tests {
         http::{header, Method, Request},
     };
     use detection::{MockAbiResolver, MockContractResolver};
+    use store::InMemoryDetectionCache;
     use tower::ServiceExt;
 
-    fn test_state() -> AppState<MockContractResolver, MockAbiResolver> {
+    fn test_state() -> AppState<MockContractResolver, MockAbiResolver, InMemoryDetectionCache> {
         AppState {
             rpc: RpcManager::mock(21_000_000),
             detection: DetectionService::new(MockContractResolver, MockAbiResolver),
+            detection_cache: InMemoryDetectionCache::default(),
             started_at: Utc::now(),
             chain_id: 11155111,
             mode: "mock".to_string(),

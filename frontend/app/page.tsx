@@ -22,13 +22,33 @@ type SystemInfo = {
 type DetectionReport = {
   url: string;
   url_kind: Record<string, string>;
+  contracts_found: Array<{
+    address: string;
+    score: number;
+    verified: boolean;
+    source: string;
+  }>;
   selected_contract: string | null;
+  abi: {
+    source: string;
+    functions: Array<{
+      name: string;
+      selector: string;
+      inputs: string[];
+      payable: boolean;
+      visibility: string;
+    }>;
+    is_proxy: boolean;
+    implementation: string | null;
+  } | null;
   mint_function: {
     name: string;
     selector: string;
     score: number;
     payable: boolean;
   } | null;
+  price_wei: string | null;
+  max_per_tx: number | null;
   confidence: "Low" | "Medium" | "High";
   warnings: string[];
   elapsed_ms: number;
@@ -66,6 +86,11 @@ export default function Home() {
 
   const analyzeDetection = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    const trimmed = detectionUrl.trim();
+    if (!trimmed) {
+      setDetectionError("Enter a URL or contract address.");
+      return;
+    }
     setDetecting(true);
     setDetectionError(null);
     setDetectionReport(null);
@@ -75,7 +100,7 @@ export default function Home() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          url: detectionUrl,
+          url: trimmed,
           chain_id: systemInfo?.chain_id ?? 11155111,
         }),
       });
@@ -103,7 +128,7 @@ export default function Home() {
             Phase 2 detection pipeline online.
           </h1>
           <p className="mt-6 max-w-2xl text-lg leading-8 text-[var(--muted)]">
-            Paste a mint or drop URL to get a read-only mock detection report before target creation exists.
+            Paste a mint or drop URL to get a read-only detection report before target creation exists.
           </p>
         </div>
 
@@ -134,7 +159,7 @@ export default function Home() {
               <p className="text-sm uppercase tracking-[0.25em] text-[var(--muted)]">URL detection</p>
               <h2 className="mt-3 text-3xl font-semibold">Mint report preview</h2>
             </div>
-            <p className="text-sm text-[var(--muted)]">Read-only mock resolver · no signing · no minting</p>
+            <p className="text-sm text-[var(--muted)]">Read-only real ABI resolver · no signing · no minting</p>
           </div>
 
           <form onSubmit={analyzeDetection} className="mt-6 flex flex-col gap-3 sm:flex-row">
@@ -159,7 +184,9 @@ export default function Home() {
             <div className="mt-6 grid gap-4 lg:grid-cols-[0.8fr_1.2fr]">
               <div className="rounded-2xl border border-white/10 bg-white/5 p-5">
                 <p className="text-xs uppercase tracking-[0.2em] text-[var(--muted)]">Confidence</p>
-                <p className="mt-3 text-4xl font-semibold">{detectionReport.confidence}</p>
+                <p className={`mt-3 text-4xl font-semibold ${confidenceColor(detectionReport.confidence)}`}>
+                  {detectionReport.confidence}
+                </p>
                 <p className="mt-3 break-all text-sm text-[var(--muted)]">{detectionReport.url}</p>
                 <p className="mt-3 text-xs text-[var(--muted)]">Resolved in {detectionReport.elapsed_ms}ms</p>
               </div>
@@ -169,13 +196,44 @@ export default function Home() {
                 <Metric label="Contract" value={detectionReport.selected_contract ?? "None"} />
                 <Metric
                   label="Mint function"
-                  value={detectionReport.mint_function?.name ?? "None"}
+                  value={
+                    detectionReport.mint_function
+                      ? `${detectionReport.mint_function.name}${detectionReport.mint_function.payable ? " · payable" : ""}`
+                      : "None"
+                  }
                 />
                 <Metric
                   label="Selector"
                   value={detectionReport.mint_function?.selector ?? "None"}
                 />
+                <Metric
+                  label="ABI source"
+                  value={detectionReport.abi?.source ?? "None"}
+                />
+                <Metric
+                  label="ABI functions"
+                  value={detectionReport.abi ? `${detectionReport.abi.functions.length}` : "None"}
+                />
               </div>
+
+              {detectionReport.contracts_found.length > 0 ? (
+                <div className="rounded-2xl border border-white/10 bg-white/5 p-5 lg:col-span-2">
+                  <p className="text-xs uppercase tracking-[0.2em] text-[var(--muted)]">Contract candidates</p>
+                  <ul className="mt-3 space-y-2 text-sm">
+                    {detectionReport.contracts_found.map((candidate) => (
+                      <li
+                        key={`${candidate.address}-${candidate.source}`}
+                        className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between"
+                      >
+                        <span className="break-all font-mono text-[var(--muted)]">{candidate.address}</span>
+                        <span className="text-xs uppercase tracking-[0.2em] text-[var(--accent)]">
+                          {candidate.source} · score {candidate.score} · {candidate.verified ? "verified" : "unverified"}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
 
               {detectionReport.warnings.length > 0 ? (
                 <div className="rounded-2xl border border-yellow-400/20 bg-yellow-400/10 p-5 lg:col-span-2">
@@ -211,4 +269,14 @@ function Metric({ label, value }: { label: string; value: string }) {
       <p className="mt-2 break-words text-2xl font-semibold">{value}</p>
     </div>
   );
+}
+
+function confidenceColor(confidence: DetectionReport["confidence"]): string {
+  if (confidence === "High") {
+    return "text-emerald-300";
+  }
+  if (confidence === "Medium") {
+    return "text-yellow-200";
+  }
+  return "text-red-300";
 }

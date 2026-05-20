@@ -5,9 +5,11 @@ use api::{app, AppState};
 use chrono::Utc;
 use detection::{
     BlockscoutAbiResolver, DetectionService, DirectContractResolver, EconomicalAbiResolver,
-    EtherscanAbiResolver, MockAbiResolver, MockContractResolver, SourcifyAbiResolver,
+    EtherscanAbiResolver, HybridContractResolver, MockAbiResolver, MockContractResolver,
+    OpenSeaHtmlContractResolver, ReservoirContractResolver, SourcifyAbiResolver,
 };
 use rpc::RpcManager;
+use store::{DetectionCacheBackend, InMemoryDetectionCache, RedisDetectionCache};
 use tokio::time::interval;
 use tracing::{error, info};
 
@@ -22,6 +24,9 @@ struct Config {
     etherscan_api_base_url: String,
     sourcify_api_base_url: String,
     blockscout_api_base_url: Option<String>,
+    reservoir_api_base_url: String,
+    reservoir_api_key: Option<String>,
+    redis_url: Option<String>,
 }
 
 impl Config {
@@ -52,6 +57,15 @@ impl Config {
             blockscout_api_base_url: env::var("BLOCKSCOUT_API_BASE_URL")
                 .ok()
                 .filter(|value| !value.trim().is_empty()),
+            reservoir_api_base_url: env::var("RESERVOIR_API_BASE_URL")
+                .unwrap_or_else(|_| "https://api.reservoir.tools".to_string()),
+            reservoir_api_key: env::var("RESERVOIR_API_KEY")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .filter(|value| !value.contains("replace_with")),
+            redis_url: env::var("REDIS_URL")
+                .ok()
+                .filter(|value| !value.trim().is_empty()),
         })
     }
 }
@@ -75,6 +89,13 @@ async fn main() -> anyhow::Result<()> {
 
     info!(%addr, "MasterMint API server starting");
 
+    let detection_cache = match &config.redis_url {
+        Some(redis_url) => {
+            DetectionCacheBackend::Redis(Box::new(RedisDetectionCache::new(redis_url).await?))
+        }
+        None => DetectionCacheBackend::InMemory(InMemoryDetectionCache::default()),
+    };
+
     if config.rpc_mode == "real-detection" {
         let resolver = EconomicalAbiResolver::new(
             SourcifyAbiResolver::new(&config.sourcify_api_base_url)?,
@@ -89,12 +110,19 @@ async fn main() -> anyhow::Result<()> {
                 .map(BlockscoutAbiResolver::new)
                 .transpose()?,
         );
+        let reservoir_or_opensea = HybridContractResolver::new(
+            ReservoirContractResolver::new(&config.reservoir_api_base_url)?
+                .with_api_key(config.reservoir_api_key.clone()),
+            OpenSeaHtmlContractResolver::new("https://opensea.io")?,
+        );
+        let contracts = HybridContractResolver::new(DirectContractResolver, reservoir_or_opensea);
         let state = AppState {
             rpc: rpc.clone(),
-            detection: DetectionService::new(DirectContractResolver, resolver),
+            detection: DetectionService::new(contracts, resolver),
+            detection_cache: detection_cache.clone(),
             started_at: Utc::now(),
             chain_id: config.chain_id,
-            mode: "mock+economical-abi".to_string(),
+            mode: "real-detection".to_string(),
         };
         tokio::spawn(block_reporter(rpc));
         axum::serve(listener, app(state))
@@ -104,6 +132,7 @@ async fn main() -> anyhow::Result<()> {
         let state = AppState {
             rpc: rpc.clone(),
             detection: DetectionService::new(MockContractResolver, MockAbiResolver),
+            detection_cache: detection_cache.clone(),
             started_at: Utc::now(),
             chain_id: config.chain_id,
             mode: config.rpc_mode.clone(),

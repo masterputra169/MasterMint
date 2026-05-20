@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -6,6 +6,16 @@ use serde::Deserialize;
 use sha3::{Digest, Keccak256};
 
 const MOCK_CONTRACT: &str = "0x0000000000000000000000000000000000000000";
+const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(HTTP_TIMEOUT)
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .build()
+        .expect("reqwest client builder")
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind")]
@@ -104,6 +114,37 @@ pub struct MockAbiResolver;
 
 #[derive(Debug, Clone, Default)]
 pub struct DirectContractResolver;
+
+#[derive(Debug, Clone)]
+pub struct ReservoirContractResolver {
+    base_url: url::Url,
+    api_key: Option<String>,
+    client: reqwest::Client,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenSeaHtmlContractResolver {
+    base_url: url::Url,
+    client: reqwest::Client,
+}
+
+#[derive(Debug, Clone)]
+pub struct HybridContractResolver<P, F> {
+    primary: P,
+    fallback: F,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReservoirCollectionsResponse {
+    collections: Vec<ReservoirCollection>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReservoirCollection {
+    #[serde(rename = "primaryContract")]
+    primary_contract: Option<String>,
+    id: Option<String>,
+}
 
 #[derive(Debug, Deserialize)]
 struct EtherscanAbiEntry {
@@ -215,7 +256,10 @@ pub fn classify_url(input: &str) -> UrlKind {
 
 pub fn score_mint_function(function: &FunctionDescriptor) -> u32 {
     let name = function.name.to_lowercase();
-    let mut score: u32 = match name.as_str() {
+    if name == "mintseadrop" {
+        return 0;
+    }
+    let base: u32 = match name.as_str() {
         "mint" => 100,
         "publicmint" | "mintpublic" => 90,
         "claim" => 70,
@@ -223,8 +267,9 @@ pub fn score_mint_function(function: &FunctionDescriptor) -> u32 {
         "drop" | "redeem" => 50,
         value if value.starts_with("mint") => 40,
         value if value.starts_with("claim") => 30,
-        _ => 0,
+        _ => return 0,
     };
+    let mut score = base;
 
     if function.payable {
         score += 20;
@@ -252,11 +297,14 @@ pub fn rank_mint_functions(abi: &ResolvedAbi) -> Vec<FunctionCandidate> {
     let mut candidates: Vec<FunctionCandidate> = abi
         .functions
         .iter()
-        .map(|function| FunctionCandidate {
-            name: function.name.clone(),
-            selector: function.selector.clone(),
-            score: score_mint_function(function),
-            payable: function.payable,
+        .filter_map(|function| {
+            let score = score_mint_function(function);
+            (score > 0).then(|| FunctionCandidate {
+                name: function.name.clone(),
+                selector: function.selector.clone(),
+                score,
+                payable: function.payable,
+            })
         })
         .collect();
     candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.score));
@@ -300,7 +348,7 @@ impl SourcifyAbiResolver {
         let base_url = url::Url::parse(base_url.as_ref()).context("invalid Sourcify base URL")?;
         Ok(Self {
             base_url,
-            client: reqwest::Client::new(),
+            client: http_client(),
         })
     }
 }
@@ -312,7 +360,7 @@ impl EtherscanAbiResolver {
         Ok(Self {
             api_key,
             base_url,
-            client: reqwest::Client::new(),
+            client: http_client(),
         })
     }
 }
@@ -322,8 +370,40 @@ impl BlockscoutAbiResolver {
         let base_url = url::Url::parse(base_url.as_ref()).context("invalid Blockscout base URL")?;
         Ok(Self {
             base_url,
-            client: reqwest::Client::new(),
+            client: http_client(),
         })
+    }
+}
+
+impl ReservoirContractResolver {
+    pub fn new(base_url: impl AsRef<str>) -> anyhow::Result<Self> {
+        let base_url = url::Url::parse(base_url.as_ref()).context("invalid Reservoir base URL")?;
+        Ok(Self {
+            base_url,
+            api_key: None,
+            client: http_client(),
+        })
+    }
+
+    pub fn with_api_key(mut self, api_key: Option<String>) -> Self {
+        self.api_key = api_key.filter(|value| !value.trim().is_empty());
+        self
+    }
+}
+
+impl OpenSeaHtmlContractResolver {
+    pub fn new(base_url: impl AsRef<str>) -> anyhow::Result<Self> {
+        let base_url = url::Url::parse(base_url.as_ref()).context("invalid OpenSea base URL")?;
+        Ok(Self {
+            base_url,
+            client: http_client(),
+        })
+    }
+}
+
+impl<P, F> HybridContractResolver<P, F> {
+    pub fn new(primary: P, fallback: F) -> Self {
+        Self { primary, fallback }
     }
 }
 
@@ -356,22 +436,36 @@ where
     pub async fn analyze(&self, request: DetectionRequest) -> anyhow::Result<DetectionReport> {
         let started_at = Instant::now();
         let url_kind = classify_url(&request.url);
-        let contracts_found = self.contract_resolver.resolve_contracts(&url_kind).await?;
+        let mut warnings = Vec::new();
+        let contracts_found = match self.contract_resolver.resolve_contracts(&url_kind).await {
+            Ok(contracts) => contracts,
+            Err(error) => {
+                tracing::warn!(error = %error, "contract resolver failed");
+                warnings.push("contract resolver unavailable".to_string());
+                Vec::new()
+            }
+        };
         let selected_contract = contracts_found
             .first()
             .map(|contract| contract.address.clone());
         let abi = match selected_contract.as_deref() {
-            Some(address) => Some(
-                self.abi_resolver
-                    .resolve_abi(address, request.chain_id)
-                    .await?,
-            ),
+            Some(address) => match self
+                .abi_resolver
+                .resolve_abi(address, request.chain_id)
+                .await
+            {
+                Ok(value) => Some(value),
+                Err(error) => {
+                    tracing::warn!(error = %error, "abi resolver failed");
+                    warnings.push("ABI provider unavailable".to_string());
+                    None
+                }
+            },
             None => None,
         };
         let mint_function = abi
             .as_ref()
             .and_then(|resolved| rank_mint_functions(resolved).into_iter().next());
-        let mut warnings = Vec::new();
         if matches!(url_kind, UrlKind::Unknown) {
             warnings.push("input could not be classified".to_string());
         }
@@ -380,6 +474,15 @@ where
         }
         if mint_function.is_none() {
             warnings.push("no mint function candidate found".to_string());
+            if abi
+                .as_ref()
+                .is_some_and(|abi| abi.functions.iter().any(|f| f.name == "mintSeaDrop"))
+            {
+                warnings.push(
+                    "OpenSea SeaDrop collection: user mint goes through SeaDrop contract, not this collection"
+                        .to_string(),
+                );
+            }
         }
 
         let mut report = DetectionReport {
@@ -389,8 +492,8 @@ where
             selected_contract,
             abi,
             mint_function,
-            price_wei: Some("0".to_string()),
-            max_per_tx: Some(1),
+            price_wei: None,
+            max_per_tx: None,
             trigger: TriggerSpec::Manual,
             confidence: Confidence::Low,
             warnings,
@@ -437,6 +540,97 @@ impl ContractResolver for DirectContractResolver {
                 source: "etherscan".to_string(),
             }]),
             _ => Ok(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl ContractResolver for ReservoirContractResolver {
+    async fn resolve_contracts(&self, kind: &UrlKind) -> anyhow::Result<Vec<CandidateContract>> {
+        let slug = match kind {
+            UrlKind::OpenSeaCollection { slug } => slug,
+            UrlKind::OpenSeaDrop { slug, .. } => slug,
+            _ => return Ok(Vec::new()),
+        };
+
+        let mut request = self
+            .client
+            .get(self.base_url.join("/collections/v7")?)
+            .query(&[("slug", slug.as_str())]);
+        if let Some(api_key) = &self.api_key {
+            request = request.header("x-api-key", api_key);
+        }
+
+        let response = request
+            .send()
+            .await
+            .context("failed to call Reservoir collections API")?
+            .error_for_status()
+            .context("Reservoir collections API returned HTTP error")?
+            .json::<ReservoirCollectionsResponse>()
+            .await
+            .context("failed to decode Reservoir collections response")?;
+
+        Ok(response
+            .collections
+            .into_iter()
+            .filter_map(|collection| {
+                collection
+                    .primary_contract
+                    .or(collection.id)
+                    .filter(|address| is_contract_address(address))
+            })
+            .map(|address| CandidateContract {
+                address,
+                score: 95,
+                verified: true,
+                source: "reservoir".to_string(),
+            })
+            .collect())
+    }
+}
+
+#[async_trait]
+impl ContractResolver for OpenSeaHtmlContractResolver {
+    async fn resolve_contracts(&self, kind: &UrlKind) -> anyhow::Result<Vec<CandidateContract>> {
+        let slug = match kind {
+            UrlKind::OpenSeaCollection { slug } => slug,
+            _ => return Ok(Vec::new()),
+        };
+        let response = self
+            .client
+            .get(self.base_url.join(&format!("/collection/{slug}/overview"))?)
+            .send()
+            .await
+            .context("failed to call OpenSea collection page")?
+            .error_for_status()
+            .context("OpenSea collection page returned HTTP error")?
+            .text()
+            .await
+            .context("failed to read OpenSea collection page")?;
+
+        Ok(extract_opensea_collection_contract(&response)
+            .into_iter()
+            .map(|address| CandidateContract {
+                address,
+                score: 80,
+                verified: false,
+                source: "opensea-html".to_string(),
+            })
+            .collect())
+    }
+}
+
+#[async_trait]
+impl<P, F> ContractResolver for HybridContractResolver<P, F>
+where
+    P: ContractResolver,
+    F: ContractResolver,
+{
+    async fn resolve_contracts(&self, kind: &UrlKind) -> anyhow::Result<Vec<CandidateContract>> {
+        match self.primary.resolve_contracts(kind).await {
+            Ok(primary) if !primary.is_empty() => Ok(primary),
+            Ok(_) | Err(_) => self.fallback.resolve_contracts(kind).await,
         }
     }
 }
@@ -647,6 +841,26 @@ fn is_contract_address(value: &str) -> bool {
         && value[2..].chars().all(|c| c.is_ascii_hexdigit())
 }
 
+pub fn extract_opensea_collection_contract(html: &str) -> Option<String> {
+    let needle = "\"__typename\":\"Chain\"";
+    let mut search_from = 0usize;
+    while let Some(found) = html[search_from..].find(needle) {
+        let abs = search_from + found;
+        let window_end = (abs + 800).min(html.len());
+        let window = &html[abs..window_end];
+        if let Some(addr_idx) = window.find("\"address\":\"0x") {
+            let start = abs + addr_idx + "\"address\":\"".len();
+            let end = (start + 42).min(html.len());
+            let candidate = &html[start..end];
+            if is_contract_address(candidate) {
+                return Some(candidate.to_ascii_lowercase());
+            }
+        }
+        search_from = abs + needle.len();
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,6 +914,81 @@ mod tests {
         };
 
         assert!(score_mint_function(&mint) > score_mint_function(&owner));
+    }
+
+    #[test]
+    fn seadrop_collection_hook_is_not_scored_as_user_mint() {
+        let mint = FunctionDescriptor {
+            name: "mintSeaDrop".to_string(),
+            selector: "0x64869dad".to_string(),
+            inputs: vec!["address".to_string(), "uint256".to_string()],
+            payable: false,
+            visibility: "external".to_string(),
+        };
+
+        assert_eq!(score_mint_function(&mint), 0);
+    }
+
+    #[test]
+    fn rank_mint_functions_excludes_zero_score_candidates() {
+        let abi = ResolvedAbi {
+            source: "EtherscanVerified".to_string(),
+            functions: vec![FunctionDescriptor {
+                name: "mintSeaDrop".to_string(),
+                selector: "0x64869dad".to_string(),
+                inputs: vec!["address".to_string(), "uint256".to_string()],
+                payable: false,
+                visibility: "external".to_string(),
+            }],
+            is_proxy: false,
+            implementation: None,
+        };
+
+        assert!(rank_mint_functions(&abi).is_empty());
+    }
+
+    #[test]
+    fn unrelated_uint256_function_scores_zero() {
+        let burn = FunctionDescriptor {
+            name: "burn".to_string(),
+            selector: "0x42966c68".to_string(),
+            inputs: vec!["uint256".to_string()],
+            payable: false,
+            visibility: "external".to_string(),
+        };
+
+        assert_eq!(score_mint_function(&burn), 0);
+    }
+
+    #[tokio::test]
+    async fn analyze_emits_seadrop_warning_when_only_seadrop_hook_present() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/");
+            then.status(200).json_body(serde_json::json!({
+                "status": "1",
+                "message": "OK",
+                "result": "[{\"type\":\"function\",\"name\":\"mintSeaDrop\",\"stateMutability\":\"nonpayable\",\"inputs\":[{\"type\":\"address\"},{\"type\":\"uint256\"}]}]"
+            }));
+        });
+        let service = DetectionService::new(
+            DirectContractResolver,
+            EtherscanAbiResolver::new("test-key", server.base_url()).unwrap(),
+        );
+
+        let report = service
+            .analyze(DetectionRequest {
+                url: MOCK_CONTRACT.to_string(),
+                chain_id: 1,
+            })
+            .await
+            .unwrap();
+
+        assert!(report.mint_function.is_none());
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.contains("SeaDrop")));
     }
 
     #[test]
@@ -1055,6 +1344,127 @@ mod tests {
             .unwrap();
 
         assert!(contracts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reservoir_contract_resolver_fetches_collection_contract() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(GET)
+                .path("/collections/v7")
+                .query_param("slug", "example-drop");
+            then.status(200).json_body(serde_json::json!({
+                "collections": [
+                    {
+                        "id": "0x0000000000000000000000000000000000000000",
+                        "primaryContract": "0x0000000000000000000000000000000000000000"
+                    }
+                ]
+            }));
+        });
+        let resolver = ReservoirContractResolver::new(server.base_url()).unwrap();
+
+        let contracts = resolver
+            .resolve_contracts(&UrlKind::OpenSeaCollection {
+                slug: "example-drop".to_string(),
+            })
+            .await
+            .unwrap();
+
+        mock.assert();
+        assert_eq!(
+            contracts,
+            vec![CandidateContract {
+                address: MOCK_CONTRACT.to_string(),
+                score: 95,
+                verified: true,
+                source: "reservoir".to_string(),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn opensea_html_contract_resolver_extracts_collection_contract() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(GET).path("/collection/the-333-archives/overview");
+            then.status(200).body(r#"
+                {"chain":{"identifier":"ethereum","__typename":"Chain","name":"Ethereum","arch":"EVM"},"address":"0x5eb82c9b5ced4c98982633976941d2cc23f4f9b9","owner":{"__typename":"Profile","address":"0x95a6fb3087b3469ed777120052e0ac3f262c81c1"},"topOffer":{"pricePerItem":{"token":{"contractAddress":"0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"}}}}
+            "#);
+        });
+        let resolver = OpenSeaHtmlContractResolver::new(server.base_url()).unwrap();
+
+        let contracts = resolver
+            .resolve_contracts(&UrlKind::OpenSeaCollection {
+                slug: "the-333-archives".to_string(),
+            })
+            .await
+            .unwrap();
+
+        mock.assert();
+        assert_eq!(
+            contracts,
+            vec![CandidateContract {
+                address: "0x5eb82c9b5ced4c98982633976941d2cc23f4f9b9".to_string(),
+                score: 80,
+                verified: false,
+                source: "opensea-html".to_string(),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn hybrid_contract_resolver_uses_direct_before_reservoir() {
+        let server = MockServer::start();
+        let reservoir = server.mock(|when, then| {
+            when.method(GET).path("/collections/v7");
+            then.status(200)
+                .json_body(serde_json::json!({ "collections": [] }));
+        });
+        let resolver = HybridContractResolver::new(
+            DirectContractResolver,
+            ReservoirContractResolver::new(server.base_url()).unwrap(),
+        );
+
+        let contracts = resolver
+            .resolve_contracts(&UrlKind::DirectContract {
+                address: MOCK_CONTRACT.to_string(),
+            })
+            .await
+            .unwrap();
+
+        reservoir.assert_hits(0);
+        assert_eq!(contracts[0].source, "direct");
+    }
+
+    #[tokio::test]
+    async fn hybrid_contract_resolver_falls_back_when_primary_errors() {
+        let reservoir = MockServer::start();
+        reservoir.mock(|when, then| {
+            when.method(GET).path("/collections/v7");
+            then.status(500);
+        });
+        let opensea = MockServer::start();
+        opensea.mock(|when, then| {
+            when.method(GET).path("/collection/the-333-archives/overview");
+            then.status(200).body(r#"
+                {"chain":{"identifier":"ethereum","__typename":"Chain","name":"Ethereum","arch":"EVM"},"address":"0x5eb82c9b5ced4c98982633976941d2cc23f4f9b9"}
+            "#);
+        });
+        let resolver = HybridContractResolver::new(
+            ReservoirContractResolver::new(reservoir.base_url()).unwrap(),
+            OpenSeaHtmlContractResolver::new(opensea.base_url()).unwrap(),
+        );
+
+        let contracts = resolver
+            .resolve_contracts(&UrlKind::OpenSeaCollection {
+                slug: "the-333-archives".to_string(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(contracts[0].address, "0x5eb82c9b5ced4c98982633976941d2cc23f4f9b9");
+        assert_eq!(contracts[0].source, "opensea-html");
     }
 
     #[tokio::test]

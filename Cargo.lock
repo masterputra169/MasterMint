@@ -43,9 +43,11 @@ dependencies = [
  "rpc",
  "serde",
  "serde_json",
+ "store",
  "tokio",
  "tower",
  "tower-http",
+ "tracing",
 ]
 
 [[package]]
@@ -430,6 +432,7 @@ dependencies = [
  "chrono",
  "detection",
  "rpc",
+ "store",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -620,6 +623,7 @@ dependencies = [
  "serde_json",
  "sha3",
  "tokio",
+ "tracing",
  "url",
 ]
 
@@ -2676,10 +2680,16 @@ name = "store"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "chrono",
  "core",
+ "detection",
+ "hex",
  "redis",
+ "serde_json",
+ "sha3",
  "sqlx",
+ "tokio",
  "uuid",
 ]
 
