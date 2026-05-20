@@ -599,7 +599,10 @@ impl ContractResolver for OpenSeaHtmlContractResolver {
         };
         let response = self
             .client
-            .get(self.base_url.join(&format!("/collection/{slug}/overview"))?)
+            .get(
+                self.base_url
+                    .join(&format!("/collection/{slug}/overview"))?,
+            )
             .send()
             .await
             .context("failed to call OpenSea collection page")?
@@ -985,10 +988,7 @@ mod tests {
             .unwrap();
 
         assert!(report.mint_function.is_none());
-        assert!(report
-            .warnings
-            .iter()
-            .any(|w| w.contains("SeaDrop")));
+        assert!(report.warnings.iter().any(|w| w.contains("SeaDrop")));
     }
 
     #[test]
@@ -1463,7 +1463,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(contracts[0].address, "0x5eb82c9b5ced4c98982633976941d2cc23f4f9b9");
+        assert_eq!(
+            contracts[0].address,
+            "0x5eb82c9b5ced4c98982633976941d2cc23f4f9b9"
+        );
         assert_eq!(contracts[0].source, "opensea-html");
     }
 
