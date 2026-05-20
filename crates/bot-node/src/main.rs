@@ -8,7 +8,7 @@ use detection::{
     EtherscanAbiResolver, HybridContractResolver, MockAbiResolver, MockContractResolver,
     OpenSeaHtmlContractResolver, ReservoirContractResolver, SourcifyAbiResolver,
 };
-use rpc::RpcManager;
+use rpc::{ChainReadBackend, JsonRpcProvider, MockChainReadProvider, RpcManager};
 use store::{DetectionCacheBackend, InMemoryDetectionCache, RedisDetectionCache};
 use tokio::time::interval;
 use tracing::{error, info};
@@ -27,6 +27,7 @@ struct Config {
     reservoir_api_base_url: String,
     reservoir_api_key: Option<String>,
     redis_url: Option<String>,
+    rpc_url: Option<String>,
 }
 
 impl Config {
@@ -64,6 +65,9 @@ impl Config {
                 .filter(|value| !value.trim().is_empty())
                 .filter(|value| !value.contains("replace_with")),
             redis_url: env::var("REDIS_URL")
+                .ok()
+                .filter(|value| !value.trim().is_empty()),
+            rpc_url: env::var("RPC_URL")
                 .ok()
                 .filter(|value| !value.trim().is_empty()),
         })
@@ -116,9 +120,13 @@ async fn main() -> anyhow::Result<()> {
             OpenSeaHtmlContractResolver::new("https://opensea.io")?,
         );
         let contracts = HybridContractResolver::new(DirectContractResolver, reservoir_or_opensea);
+        let chain: ChainReadBackend = match &config.rpc_url {
+            Some(rpc_url) => JsonRpcProvider::new(rpc_url)?.into(),
+            None => MockChainReadProvider::new().into(),
+        };
         let state = AppState {
             rpc: rpc.clone(),
-            detection: DetectionService::new(contracts, resolver),
+            detection: DetectionService::new_with_chain(contracts, resolver, chain),
             detection_cache: detection_cache.clone(),
             started_at: Utc::now(),
             chain_id: config.chain_id,

@@ -9,7 +9,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use detection::{AbiResolver, ContractResolver, DetectionRequest, DetectionService};
-use rpc::RpcManager;
+use rpc::{ChainReadProvider, RpcManager};
 use serde::Serialize;
 use store::DetectionCache;
 use tower_http::cors::CorsLayer;
@@ -17,14 +17,15 @@ use tower_http::cors::CorsLayer;
 const DETECTION_CACHE_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Clone)]
-pub struct AppState<R, A, C>
+pub struct AppState<R, A, C, Ch>
 where
     R: ContractResolver,
     A: AbiResolver,
     C: DetectionCache,
+    Ch: ChainReadProvider,
 {
     pub rpc: RpcManager,
-    pub detection: DetectionService<R, A>,
+    pub detection: DetectionService<R, A, Ch>,
     pub detection_cache: C,
     pub started_at: DateTime<Utc>,
     pub chain_id: u64,
@@ -49,11 +50,12 @@ pub struct ErrorResponse {
     pub error: String,
 }
 
-pub fn app<R, A, C>(state: AppState<R, A, C>) -> Router
+pub fn app<R, A, C, Ch>(state: AppState<R, A, C, Ch>) -> Router
 where
     R: ContractResolver + 'static,
     A: AbiResolver + 'static,
     C: DetectionCache + 'static,
+    Ch: ChainReadProvider + 'static,
 {
     let cors = CorsLayer::new()
         .allow_origin(HeaderValue::from_static("http://localhost:3000"))
@@ -74,11 +76,12 @@ async fn health() -> Json<HealthResponse> {
     })
 }
 
-async fn system_info<R, A, C>(State(state): State<Arc<AppState<R, A, C>>>) -> Response
+async fn system_info<R, A, C, Ch>(State(state): State<Arc<AppState<R, A, C, Ch>>>) -> Response
 where
     R: ContractResolver,
     A: AbiResolver,
     C: DetectionCache,
+    Ch: ChainReadProvider,
 {
     match state.rpc.current_block().await {
         Ok(current_block) => Json(SystemInfoResponse {
@@ -101,14 +104,15 @@ where
     }
 }
 
-async fn analyze_detection<R, A, C>(
-    State(state): State<Arc<AppState<R, A, C>>>,
+async fn analyze_detection<R, A, C, Ch>(
+    State(state): State<Arc<AppState<R, A, C, Ch>>>,
     Json(request): Json<DetectionRequest>,
 ) -> Response
 where
     R: ContractResolver,
     A: AbiResolver,
     C: DetectionCache,
+    Ch: ChainReadProvider,
 {
     if request.url.trim().is_empty() {
         return (
@@ -163,10 +167,16 @@ mod tests {
         http::{header, Method, Request},
     };
     use detection::{MockAbiResolver, MockContractResolver};
+    use rpc::NoopChainReadProvider;
     use store::InMemoryDetectionCache;
     use tower::ServiceExt;
 
-    fn test_state() -> AppState<MockContractResolver, MockAbiResolver, InMemoryDetectionCache> {
+    fn test_state() -> AppState<
+        MockContractResolver,
+        MockAbiResolver,
+        InMemoryDetectionCache,
+        NoopChainReadProvider,
+    > {
         AppState {
             rpc: RpcManager::mock(21_000_000),
             detection: DetectionService::new(MockContractResolver, MockAbiResolver),

@@ -47,6 +47,28 @@ type DetectionReport = {
     score: number;
     payable: boolean;
   } | null;
+  mint_target: {
+    platform: string;
+    contract: string;
+    function_name: string;
+    selector: string;
+    payable: boolean;
+    value_wei: string | null;
+    arguments: Array<{
+      name: string;
+      kind: string;
+      source: string;
+      value: string | null;
+    }>;
+    confidence: number;
+  } | null;
+  sale_state: {
+    active: boolean | null;
+    start_time: number | null;
+    end_time: number | null;
+    max_per_wallet: number | null;
+    max_per_tx: number | null;
+  } | null;
   price_wei: string | null;
   max_per_tx: number | null;
   confidence: "Low" | "Medium" | "High";
@@ -204,7 +226,15 @@ export default function Home() {
                 />
                 <Metric
                   label="Selector"
-                  value={detectionReport.mint_function?.selector ?? "None"}
+                  value={detectionReport.mint_target?.selector ?? detectionReport.mint_function?.selector ?? "None"}
+                />
+                <Metric
+                  label="Mint target"
+                  value={detectionReport.mint_target?.contract ?? "None"}
+                />
+                <Metric
+                  label="Price wei"
+                  value={detectionReport.price_wei ?? "None"}
                 />
                 <Metric
                   label="ABI source"

@@ -357,6 +357,8 @@ mod tests {
             selected_contract: None,
             abi: None,
             mint_function: None,
+            mint_target: None,
+            sale_state: None,
             price_wei: None,
             max_per_tx: None,
             trigger: detection::TriggerSpec::Manual,

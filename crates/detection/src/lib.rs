@@ -1,7 +1,11 @@
 use std::time::{Duration, Instant};
 
+pub mod abi;
+pub mod platforms;
+
 use anyhow::Context;
 use async_trait::async_trait;
+use rpc::{ChainReadProvider, NoopChainReadProvider};
 use serde::Deserialize;
 use sha3::{Digest, Keccak256};
 
@@ -81,6 +85,35 @@ pub struct DetectionRequest {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct MintArgument {
+    pub name: String,
+    pub kind: String,
+    pub source: String,
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct MintTargetCandidate {
+    pub platform: String,
+    pub contract: String,
+    pub function_name: String,
+    pub selector: String,
+    pub payable: bool,
+    pub value_wei: Option<String>,
+    pub arguments: Vec<MintArgument>,
+    pub confidence: u32,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct SaleState {
+    pub active: Option<bool>,
+    pub start_time: Option<u64>,
+    pub end_time: Option<u64>,
+    pub max_per_wallet: Option<u32>,
+    pub max_per_tx: Option<u32>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct DetectionReport {
     pub url: String,
     pub url_kind: UrlKind,
@@ -88,6 +121,8 @@ pub struct DetectionReport {
     pub selected_contract: Option<String>,
     pub abi: Option<ResolvedAbi>,
     pub mint_function: Option<FunctionCandidate>,
+    pub mint_target: Option<MintTargetCandidate>,
+    pub sale_state: Option<SaleState>,
     pub price_wei: Option<String>,
     pub max_per_tx: Option<u32>,
     pub trigger: TriggerSpec,
@@ -206,9 +241,10 @@ pub struct EconomicalAbiResolver {
 }
 
 #[derive(Debug, Clone)]
-pub struct DetectionService<R, A> {
+pub struct DetectionService<R, A, C = NoopChainReadProvider> {
     contract_resolver: R,
     abi_resolver: A,
+    chain: C,
 }
 
 pub type MockDetectionService = DetectionService<MockContractResolver, MockAbiResolver>;
@@ -323,6 +359,7 @@ pub fn compute_confidence(report: &DetectionReport) -> Confidence {
         .mint_function
         .as_ref()
         .is_some_and(|function| function.score >= 150)
+        || report.mint_target.is_some()
     {
         score += 20;
     }
@@ -421,15 +458,27 @@ impl EconomicalAbiResolver {
     }
 }
 
-impl<R, A> DetectionService<R, A>
+impl<R, A> DetectionService<R, A, NoopChainReadProvider>
 where
     R: ContractResolver,
     A: AbiResolver,
 {
     pub fn new(contract_resolver: R, abi_resolver: A) -> Self {
+        Self::new_with_chain(contract_resolver, abi_resolver, NoopChainReadProvider)
+    }
+}
+
+impl<R, A, C> DetectionService<R, A, C>
+where
+    R: ContractResolver,
+    A: AbiResolver,
+    C: ChainReadProvider,
+{
+    pub fn new_with_chain(contract_resolver: R, abi_resolver: A, chain: C) -> Self {
         Self {
             contract_resolver,
             abi_resolver,
+            chain,
         }
     }
 
@@ -466,13 +515,81 @@ where
         let mint_function = abi
             .as_ref()
             .and_then(|resolved| rank_mint_functions(resolved).into_iter().next());
+        let mut mint_target: Option<MintTargetCandidate> = None;
+        let mut sale_state: Option<SaleState> = None;
+        let mut price_wei: Option<String> = None;
+        let mut max_per_tx: Option<u32> = None;
+        if let (Some(address), Some(resolved_abi)) = (selected_contract.as_deref(), abi.as_ref()) {
+            if platforms::seadrop::is_seadrop_collection(resolved_abi) {
+                match platforms::seadrop::detect_seadrop_target(address, resolved_abi, &self.chain)
+                    .await
+                {
+                    Ok(Some(detection)) => {
+                        price_wei = detection.target.value_wei.clone();
+                        max_per_tx = detection.target.max_per_wallet;
+                        sale_state = Some(SaleState {
+                            active: detection.sale.active,
+                            start_time: detection.sale.start_time,
+                            end_time: detection.sale.end_time,
+                            max_per_wallet: detection.sale.max_per_wallet,
+                            max_per_tx: detection.sale.max_per_wallet,
+                        });
+                        mint_target = Some(MintTargetCandidate {
+                            platform: detection.target.platform,
+                            contract: detection.target.contract,
+                            function_name: detection.target.function_name,
+                            selector: detection.target.selector,
+                            payable: detection.target.payable,
+                            value_wei: detection.target.value_wei,
+                            arguments: vec![
+                                MintArgument {
+                                    name: "nftContract".to_string(),
+                                    kind: "address".to_string(),
+                                    source: "constant".to_string(),
+                                    value: Some(address.to_string()),
+                                },
+                                MintArgument {
+                                    name: "feeRecipient".to_string(),
+                                    kind: "address".to_string(),
+                                    source: "runtime".to_string(),
+                                    value: None,
+                                },
+                                MintArgument {
+                                    name: "minterIfNotPayer".to_string(),
+                                    kind: "address".to_string(),
+                                    source: "runtime".to_string(),
+                                    value: None,
+                                },
+                                MintArgument {
+                                    name: "quantity".to_string(),
+                                    kind: "uint256".to_string(),
+                                    source: "user".to_string(),
+                                    value: None,
+                                },
+                            ],
+                            confidence: 80,
+                        });
+                    }
+                    Ok(None) => {
+                        warnings.push(
+                            "OpenSea SeaDrop collection: SeaDrop public drop unavailable on chain"
+                                .to_string(),
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, "seadrop adapter failed");
+                        warnings.push("SeaDrop adapter failed".to_string());
+                    }
+                }
+            }
+        }
         if matches!(url_kind, UrlKind::Unknown) {
             warnings.push("input could not be classified".to_string());
         }
         if selected_contract.is_none() {
             warnings.push("no contract candidates found".to_string());
         }
-        if mint_function.is_none() {
+        if mint_function.is_none() && mint_target.is_none() {
             warnings.push("no mint function candidate found".to_string());
             if abi
                 .as_ref()
@@ -492,8 +609,10 @@ where
             selected_contract,
             abi,
             mint_function,
-            price_wei: None,
-            max_per_tx: None,
+            mint_target,
+            sale_state,
+            price_wei,
+            max_per_tx,
             trigger: TriggerSpec::Manual,
             confidence: Confidence::Low,
             warnings,
@@ -1501,5 +1620,141 @@ mod tests {
 
         assert_eq!(report.confidence, Confidence::High);
         assert_eq!(report.selected_contract, Some(MOCK_CONTRACT.to_string()));
+    }
+
+    fn seadrop_collection_abi() -> ResolvedAbi {
+        ResolvedAbi {
+            source: "EtherscanVerified".to_string(),
+            functions: vec![
+                FunctionDescriptor {
+                    name: "mintSeaDrop".to_string(),
+                    selector: "0x64869dad".to_string(),
+                    inputs: vec!["address".to_string(), "uint256".to_string()],
+                    payable: false,
+                    visibility: "external".to_string(),
+                },
+                FunctionDescriptor {
+                    name: "updateAllowedSeaDrop".to_string(),
+                    selector: "0x60c308b6".to_string(),
+                    inputs: vec!["address[]".to_string()],
+                    payable: false,
+                    visibility: "external".to_string(),
+                },
+                FunctionDescriptor {
+                    name: "updatePublicDrop".to_string(),
+                    selector: "0x62acf0e5".to_string(),
+                    inputs: vec!["address".to_string(), "tuple".to_string()],
+                    payable: false,
+                    visibility: "external".to_string(),
+                },
+            ],
+            is_proxy: false,
+            implementation: None,
+        }
+    }
+
+    fn encoded_public_drop(price_wei: u128, max_per_wallet: u32, fee_bps: u16) -> String {
+        let mut buf = String::from("0x");
+        buf.push_str(&format!("{:064x}", price_wei));
+        buf.push_str(&format!("{:064x}", 1_700_000_000u64));
+        buf.push_str(&format!("{:064x}", 2_000_000_000u64));
+        buf.push_str(&format!("{:064x}", max_per_wallet));
+        buf.push_str(&format!("{:064x}", fee_bps));
+        buf.push_str(&format!("{:064x}", 1u8));
+        buf
+    }
+
+    #[tokio::test]
+    async fn seadrop_adapter_detects_public_drop_target() {
+        use rpc::MockChainReadProvider;
+
+        let collection = "0x5eb82c9b5ced4c98982633976941d2cc23f4f9b9";
+        let seadrop = "0x00005ea00ac477b1030ce78506496e8c2de24bf5";
+        let chain = MockChainReadProvider::new();
+        chain.expect_call(
+            collection,
+            "0x60c308b6",
+            "0x".to_string() + &format!("{:0>64}", seadrop.trim_start_matches("0x")),
+        );
+        chain.expect_call(
+            seadrop,
+            format!(
+                "0x{:0>8}{:0>64}",
+                "8a695528",
+                collection.trim_start_matches("0x")
+            ),
+            encoded_public_drop(1_000_000_000_000_000, 5, 500),
+        );
+
+        let detection = crate::platforms::seadrop::detect_seadrop_target(
+            collection,
+            &seadrop_collection_abi(),
+            &chain,
+        )
+        .await
+        .unwrap()
+        .expect("seadrop target");
+
+        assert_eq!(detection.target.platform, "OpenSeaSeaDrop");
+        assert_eq!(detection.target.contract.to_lowercase(), seadrop);
+        assert_eq!(detection.target.function_name, "mintPublic");
+        assert_eq!(detection.target.selector, "0x5b70ea9f");
+        assert!(detection.target.payable);
+        assert_eq!(
+            detection.target.value_wei.as_deref(),
+            Some("1000000000000000")
+        );
+        assert_eq!(detection.sale.max_per_wallet, Some(5));
+        assert_eq!(detection.sale.start_time, Some(1_700_000_000));
+        assert_eq!(detection.sale.end_time, Some(2_000_000_000));
+        assert_eq!(detection.sale.active, Some(true));
+    }
+
+    #[tokio::test]
+    async fn seadrop_adapter_warns_when_seadrop_address_not_resolvable() {
+        use rpc::MockChainReadProvider;
+
+        let collection = "0x5eb82c9b5ced4c98982633976941d2cc23f4f9b9";
+        let chain = MockChainReadProvider::new();
+        chain.expect_call(collection, "0x60c308b6", "0x".to_string());
+
+        let detection = crate::platforms::seadrop::detect_seadrop_target(
+            collection,
+            &seadrop_collection_abi(),
+            &chain,
+        )
+        .await
+        .unwrap();
+
+        assert!(detection.is_none());
+    }
+
+    #[tokio::test]
+    async fn seadrop_adapter_returns_none_for_non_seadrop_abi() {
+        use rpc::MockChainReadProvider;
+
+        let chain = MockChainReadProvider::new();
+        let abi = ResolvedAbi {
+            source: "EtherscanVerified".to_string(),
+            functions: vec![FunctionDescriptor {
+                name: "mint".to_string(),
+                selector: "0xa0712d68".to_string(),
+                inputs: vec!["uint256".to_string()],
+                payable: true,
+                visibility: "external".to_string(),
+            }],
+            is_proxy: false,
+            implementation: None,
+        };
+
+        let detection = crate::platforms::seadrop::detect_seadrop_target(
+            "0x0000000000000000000000000000000000000000",
+            &abi,
+            &chain,
+        )
+        .await
+        .unwrap();
+
+        assert!(detection.is_none());
     }
 }
