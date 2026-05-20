@@ -583,6 +583,89 @@ where
                 }
             }
 
+            if mint_target.is_none() && platforms::thirdweb::is_thirdweb_drop(resolved_abi) {
+                match platforms::thirdweb::detect_thirdweb_target(
+                    address,
+                    resolved_abi,
+                    &self.chain,
+                )
+                .await
+                {
+                    Ok(Some(detection)) => {
+                        price_wei = detection.target.value_wei.clone();
+                        sale_state = Some(SaleState {
+                            active: None,
+                            start_time: None,
+                            end_time: None,
+                            max_per_wallet: detection.target.max_per_wallet,
+                            max_per_tx: None,
+                        });
+                        warnings.extend(detection.warnings);
+                        mint_target = Some(MintTargetCandidate {
+                            platform: detection.target.platform,
+                            contract: detection.target.contract,
+                            function_name: detection.target.function_name,
+                            selector: detection.target.selector,
+                            payable: detection.target.payable,
+                            value_wei: detection.target.value_wei,
+                            arguments: vec![
+                                MintArgument {
+                                    name: "receiver".to_string(),
+                                    kind: "address".to_string(),
+                                    source: "runtime".to_string(),
+                                    value: None,
+                                },
+                                MintArgument {
+                                    name: "quantity".to_string(),
+                                    kind: "uint256".to_string(),
+                                    source: "user".to_string(),
+                                    value: None,
+                                },
+                                MintArgument {
+                                    name: "currency".to_string(),
+                                    kind: "address".to_string(),
+                                    source: "claimCondition".to_string(),
+                                    value: detection.target.currency,
+                                },
+                                MintArgument {
+                                    name: "pricePerToken".to_string(),
+                                    kind: "uint256".to_string(),
+                                    source: "claimCondition".to_string(),
+                                    value: detection.target.price_per_token_wei,
+                                },
+                                MintArgument {
+                                    name: "allowlistProof".to_string(),
+                                    kind: "tuple".to_string(),
+                                    source: if detection.target.allowlist_required {
+                                        "allowlist"
+                                    } else {
+                                        "empty"
+                                    }
+                                    .to_string(),
+                                    value: None,
+                                },
+                                MintArgument {
+                                    name: "data".to_string(),
+                                    kind: "bytes".to_string(),
+                                    source: "empty".to_string(),
+                                    value: Some("0x".to_string()),
+                                },
+                            ],
+                            confidence: if detection.target.allowlist_required {
+                                55
+                            } else {
+                                80
+                            },
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(error = %error, "thirdweb adapter failed");
+                        warnings.push("Thirdweb adapter failed".to_string());
+                    }
+                }
+            }
+
             match platforms::generic::detect_generic_sale(address, resolved_abi, &self.chain).await
             {
                 Ok(generic) => {
@@ -1914,6 +1997,121 @@ mod tests {
         assert_eq!(
             report.sale_state.as_ref().and_then(|sale| sale.active),
             Some(true)
+        );
+    }
+
+    fn thirdweb_drop_abi() -> ResolvedAbi {
+        ResolvedAbi {
+            source: "EtherscanVerified".to_string(),
+            functions: vec![
+                FunctionDescriptor {
+                    name: "claim".to_string(),
+                    selector: function_selector(
+                        "claim",
+                        &[
+                            "address".to_string(),
+                            "uint256".to_string(),
+                            "address".to_string(),
+                            "uint256".to_string(),
+                            "(bytes32[],uint256,uint256,address)".to_string(),
+                            "bytes".to_string(),
+                        ],
+                    ),
+                    inputs: vec![
+                        "address".to_string(),
+                        "uint256".to_string(),
+                        "address".to_string(),
+                        "uint256".to_string(),
+                        "tuple".to_string(),
+                        "bytes".to_string(),
+                    ],
+                    payable: true,
+                    visibility: "external".to_string(),
+                },
+                FunctionDescriptor {
+                    name: "getActiveClaimConditionId".to_string(),
+                    selector: function_selector("getActiveClaimConditionId", &[]),
+                    inputs: vec![],
+                    payable: false,
+                    visibility: "external".to_string(),
+                },
+                FunctionDescriptor {
+                    name: "getClaimConditionById".to_string(),
+                    selector: function_selector("getClaimConditionById", &["uint256".to_string()]),
+                    inputs: vec!["uint256".to_string()],
+                    payable: false,
+                    visibility: "external".to_string(),
+                },
+            ],
+            is_proxy: false,
+            implementation: None,
+        }
+    }
+
+    #[derive(Clone)]
+    struct ThirdwebAbiResolver;
+
+    #[async_trait]
+    impl AbiResolver for ThirdwebAbiResolver {
+        async fn resolve_abi(&self, _address: &str, _chain_id: u64) -> anyhow::Result<ResolvedAbi> {
+            Ok(thirdweb_drop_abi())
+        }
+    }
+
+    fn encoded_thirdweb_claim_condition(price_wei: u128, max_per_wallet: u32) -> String {
+        let mut buf = "0x".to_string();
+        buf.push_str(&format!("{:064x}", 0));
+        buf.push_str(&format!("{:064x}", 1000));
+        buf.push_str(&format!("{:064x}", 0));
+        buf.push_str(&format!("{:064x}", max_per_wallet));
+        buf.push_str("0000000000000000000000000000000000000000000000000000000000000000");
+        buf.push_str(&format!("{:064x}", price_wei));
+        buf.push_str("000000000000000000000000eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+        buf.push_str(&format!("{:064x}", 64 * 8));
+        buf.push_str(&format!("{:064x}", 0));
+        buf
+    }
+
+    #[tokio::test]
+    async fn analyze_populates_thirdweb_claim_target() {
+        use rpc::MockChainReadProvider;
+
+        let chain = MockChainReadProvider::new();
+        chain.expect_call(
+            MOCK_CONTRACT,
+            function_selector("getActiveClaimConditionId", &[]),
+            encoded_uint(7),
+        );
+        chain.expect_call(
+            MOCK_CONTRACT,
+            format!(
+                "{}{:064x}",
+                function_selector("getClaimConditionById", &["uint256".to_string()]),
+                7
+            ),
+            encoded_thirdweb_claim_condition(42, 3),
+        );
+        let service =
+            DetectionService::new_with_chain(MockContractResolver, ThirdwebAbiResolver, chain);
+
+        let report = service
+            .analyze(DetectionRequest {
+                url: MOCK_CONTRACT.to_string(),
+                chain_id: 11155111,
+            })
+            .await
+            .unwrap();
+
+        let target = report.mint_target.as_ref().expect("thirdweb mint target");
+        assert_eq!(target.platform, "Thirdweb");
+        assert_eq!(target.function_name, "claim");
+        assert_eq!(target.value_wei.as_deref(), Some("42"));
+        assert_eq!(
+            report
+                .sale_state
+                .as_ref()
+                .and_then(|sale| sale.max_per_wallet),
+            Some(3)
         );
     }
 }
