@@ -666,6 +666,47 @@ where
                 }
             }
 
+            if mint_target.is_none() && platforms::zora::is_zora_drop(resolved_abi) {
+                match platforms::zora::detect_zora_target(address, resolved_abi, &self.chain).await
+                {
+                    Ok(Some(detection)) => {
+                        price_wei = detection.target.value_wei.clone();
+                        sale_state = Some(SaleState {
+                            active: detection.target.active,
+                            start_time: detection.target.start_time,
+                            end_time: detection.target.end_time,
+                            max_per_wallet: detection.target.max_per_wallet,
+                            max_per_tx: None,
+                        });
+                        warnings.extend(detection.warnings);
+                        mint_target = Some(MintTargetCandidate {
+                            platform: detection.target.platform,
+                            contract: detection.target.contract,
+                            function_name: detection.target.function_name,
+                            selector: detection.target.selector,
+                            payable: detection.target.payable,
+                            value_wei: detection.target.value_wei,
+                            arguments: vec![MintArgument {
+                                name: "quantity".to_string(),
+                                kind: "uint256".to_string(),
+                                source: "user".to_string(),
+                                value: None,
+                            }],
+                            confidence: if detection.target.active == Some(false) {
+                                55
+                            } else {
+                                80
+                            },
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(error = %error, "zora adapter failed");
+                        warnings.push("Zora adapter failed".to_string());
+                    }
+                }
+            }
+
             match platforms::generic::detect_generic_sale(address, resolved_abi, &self.chain).await
             {
                 Ok(generic) => {
@@ -2181,5 +2222,134 @@ mod tests {
             "expected Manifold warning, got: {:?}",
             report.warnings,
         );
+    }
+
+    fn zora_drop_abi() -> ResolvedAbi {
+        ResolvedAbi {
+            source: "EtherscanVerified".to_string(),
+            functions: vec![
+                FunctionDescriptor {
+                    name: "purchase".to_string(),
+                    selector: function_selector("purchase", &["uint256".to_string()]),
+                    inputs: vec!["uint256".to_string()],
+                    payable: true,
+                    visibility: "external".to_string(),
+                },
+                FunctionDescriptor {
+                    name: "saleDetails".to_string(),
+                    selector: function_selector("saleDetails", &[]),
+                    inputs: vec![],
+                    payable: false,
+                    visibility: "external".to_string(),
+                },
+            ],
+            is_proxy: false,
+            implementation: None,
+        }
+    }
+
+    #[derive(Clone)]
+    struct ZoraAbiResolver;
+
+    #[async_trait]
+    impl AbiResolver for ZoraAbiResolver {
+        async fn resolve_abi(&self, _address: &str, _chain_id: u64) -> anyhow::Result<ResolvedAbi> {
+            Ok(zora_drop_abi())
+        }
+    }
+
+    fn encoded_zora_sale_details(price_wei: u128, max_per_wallet: u32, active: bool) -> String {
+        let mut buf = "0x".to_string();
+        buf.push_str(&format!("{:064x}", u128::from(active)));
+        buf.push_str(&format!("{:064x}", 0));
+        buf.push_str(&format!("{:064x}", price_wei));
+        buf.push_str(&format!("{:064x}", 100));
+        buf.push_str(&format!("{:064x}", 200));
+        buf.push_str(&format!("{:064x}", 0));
+        buf.push_str(&format!("{:064x}", 0));
+        buf.push_str("0000000000000000000000000000000000000000000000000000000000000000");
+        buf.push_str(&format!("{:064x}", max_per_wallet));
+        buf.push_str(&format!("{:064x}", 0));
+        buf.push_str(&format!("{:064x}", 1000));
+        buf
+    }
+
+    #[tokio::test]
+    async fn analyze_populates_zora_purchase_target() {
+        use rpc::MockChainReadProvider;
+
+        let chain = MockChainReadProvider::new();
+        chain.expect_call(
+            MOCK_CONTRACT,
+            function_selector("saleDetails", &[]),
+            encoded_zora_sale_details(42, 3, true),
+        );
+        let service =
+            DetectionService::new_with_chain(MockContractResolver, ZoraAbiResolver, chain);
+
+        let report = service
+            .analyze(DetectionRequest {
+                url: MOCK_CONTRACT.to_string(),
+                chain_id: 11155111,
+            })
+            .await
+            .unwrap();
+
+        let target = report.mint_target.as_ref().expect("zora mint target");
+        assert_eq!(target.platform, "Zora");
+        assert_eq!(target.function_name, "purchase");
+        assert_eq!(target.value_wei.as_deref(), Some("42"));
+        assert_eq!(
+            report.sale_state.as_ref().and_then(|sale| sale.active),
+            Some(true)
+        );
+        assert_eq!(
+            report
+                .sale_state
+                .as_ref()
+                .and_then(|sale| sale.max_per_wallet),
+            Some(3)
+        );
+        assert_eq!(
+            report.sale_state.as_ref().and_then(|sale| sale.start_time),
+            Some(100)
+        );
+        assert_eq!(
+            report.sale_state.as_ref().and_then(|sale| sale.end_time),
+            Some(200)
+        );
+    }
+
+    #[tokio::test]
+    async fn analyze_warns_when_zora_public_sale_inactive() {
+        use rpc::MockChainReadProvider;
+
+        let chain = MockChainReadProvider::new();
+        chain.expect_call(
+            MOCK_CONTRACT,
+            function_selector("saleDetails", &[]),
+            encoded_zora_sale_details(42, 3, false),
+        );
+        let service =
+            DetectionService::new_with_chain(MockContractResolver, ZoraAbiResolver, chain);
+
+        let report = service
+            .analyze(DetectionRequest {
+                url: MOCK_CONTRACT.to_string(),
+                chain_id: 11155111,
+            })
+            .await
+            .unwrap();
+
+        let target = report.mint_target.as_ref().expect("zora mint target");
+        assert_eq!(target.confidence, 55);
+        assert_eq!(
+            report.sale_state.as_ref().and_then(|sale| sale.active),
+            Some(false)
+        );
+        assert!(report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("Zora public sale is not active")));
     }
 }
