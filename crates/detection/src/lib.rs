@@ -694,6 +694,14 @@ where
                     tracing::warn!(error = %error, "generic sale probe failed");
                 }
             }
+
+            if mint_target.is_none() {
+                if let Some(detection) =
+                    platforms::manifold::detect_manifold_lazy_claim(resolved_abi)
+                {
+                    warnings.extend(detection.warnings);
+                }
+            }
         }
         if matches!(url_kind, UrlKind::Unknown) {
             warnings.push("input could not be classified".to_string());
@@ -2112,6 +2120,66 @@ mod tests {
                 .as_ref()
                 .and_then(|sale| sale.max_per_wallet),
             Some(3)
+        );
+    }
+
+    fn manifold_creator_abi() -> ResolvedAbi {
+        ResolvedAbi {
+            source: "EtherscanVerified".to_string(),
+            functions: vec![
+                FunctionDescriptor {
+                    name: "getExtensions".to_string(),
+                    selector: function_selector("getExtensions", &[]),
+                    inputs: vec![],
+                    payable: false,
+                    visibility: "external".to_string(),
+                },
+                FunctionDescriptor {
+                    name: "registerExtension".to_string(),
+                    selector: function_selector(
+                        "registerExtension",
+                        &["address".to_string(), "string".to_string()],
+                    ),
+                    inputs: vec!["address".to_string(), "string".to_string()],
+                    payable: false,
+                    visibility: "external".to_string(),
+                },
+            ],
+            is_proxy: false,
+            implementation: None,
+        }
+    }
+
+    #[derive(Clone)]
+    struct ManifoldAbiResolver;
+
+    #[async_trait]
+    impl AbiResolver for ManifoldAbiResolver {
+        async fn resolve_abi(&self, _address: &str, _chain_id: u64) -> anyhow::Result<ResolvedAbi> {
+            Ok(manifold_creator_abi())
+        }
+    }
+
+    #[tokio::test]
+    async fn analyze_warns_for_manifold_creator_without_instance() {
+        let service = DetectionService::new(MockContractResolver, ManifoldAbiResolver);
+
+        let report = service
+            .analyze(DetectionRequest {
+                url: MOCK_CONTRACT.to_string(),
+                chain_id: 11155111,
+            })
+            .await
+            .unwrap();
+
+        assert!(report.mint_target.is_none());
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("Manifold")),
+            "expected Manifold warning, got: {:?}",
+            report.warnings,
         );
     }
 }
