@@ -5,7 +5,7 @@ pub mod platforms;
 
 use anyhow::Context;
 use async_trait::async_trait;
-use rpc::{ChainReadProvider, NoopChainReadProvider};
+use rpc::{ChainReadBackend, ChainReadProvider, NoopChainReadProvider};
 use serde::Deserialize;
 use sha3::{Digest, Keccak256};
 
@@ -20,6 +20,9 @@ fn http_client() -> reqwest::Client {
         .build()
         .expect("reqwest client builder")
 }
+
+const OPENSEA_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind")]
@@ -141,6 +144,29 @@ pub trait AbiResolver: Send + Sync + Clone {
     async fn resolve_abi(&self, address: &str, chain_id: u64) -> anyhow::Result<ResolvedAbi>;
 }
 
+#[async_trait::async_trait]
+pub trait DetectionServiceTrait: Send + Sync {
+    async fn analyze(
+        &self,
+        request: DetectionRequest,
+    ) -> anyhow::Result<DetectionReport>;
+}
+
+#[async_trait::async_trait]
+impl<R, A, C> DetectionServiceTrait for DetectionService<R, A, C>
+where
+    R: ContractResolver + 'static,
+    A: AbiResolver + 'static,
+    C: rpc::ChainReadProvider + 'static,
+{
+    async fn analyze(
+        &self,
+        request: DetectionRequest,
+    ) -> anyhow::Result<DetectionReport> {
+        DetectionService::analyze(self, request).await
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MockContractResolver;
 
@@ -160,13 +186,50 @@ pub struct ReservoirContractResolver {
 #[derive(Debug, Clone)]
 pub struct OpenSeaHtmlContractResolver {
     base_url: url::Url,
+    api_base_url: url::Url,
+    api_key: Option<String>,
     client: reqwest::Client,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CustomSiteContractResolver {
+    client: reqwest::Client,
+}
+
+impl CustomSiteContractResolver {
+    pub fn new() -> Self {
+        Self {
+            client: http_client(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BytecodeHeuristicAbiResolver {
+    chain: ChainReadBackend,
+}
+
+impl BytecodeHeuristicAbiResolver {
+    pub fn new(chain: ChainReadBackend) -> Self {
+        Self { chain }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct HybridContractResolver<P, F> {
     primary: P,
     fallback: F,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenSeaCollectionResponse {
+    #[serde(default)]
+    contracts: Vec<OpenSeaCollectionContract>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenSeaCollectionContract {
+    address: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -206,11 +269,6 @@ struct EtherscanAbiResponse {
 
 #[derive(Debug, Deserialize)]
 struct SourcifyMetadataResponse {
-    output: SourcifyOutput,
-}
-
-#[derive(Debug, Deserialize)]
-struct SourcifyOutput {
     abi: Vec<EtherscanAbiEntry>,
 }
 
@@ -238,6 +296,7 @@ pub struct EconomicalAbiResolver {
     sourcify: SourcifyAbiResolver,
     etherscan: Option<EtherscanAbiResolver>,
     blockscout: Option<BlockscoutAbiResolver>,
+    bytecode: Option<BytecodeHeuristicAbiResolver>,
 }
 
 #[derive(Debug, Clone)]
@@ -432,9 +491,60 @@ impl OpenSeaHtmlContractResolver {
     pub fn new(base_url: impl AsRef<str>) -> anyhow::Result<Self> {
         let base_url = url::Url::parse(base_url.as_ref()).context("invalid OpenSea base URL")?;
         Ok(Self {
+            api_base_url: base_url.clone(),
             base_url,
+            api_key: None,
             client: http_client(),
         })
+    }
+
+    pub fn with_api_base_url(mut self, api_base_url: impl AsRef<str>) -> anyhow::Result<Self> {
+        self.api_base_url =
+            url::Url::parse(api_base_url.as_ref()).context("invalid OpenSea API base URL")?;
+        Ok(self)
+    }
+
+    pub fn with_api_key(mut self, api_key: Option<String>) -> Self {
+        self.api_key = api_key.filter(|value| !value.trim().is_empty());
+        self
+    }
+
+    async fn resolve_contracts_via_api(
+        &self,
+        slug: &str,
+    ) -> anyhow::Result<Vec<CandidateContract>> {
+        let mut request = self
+            .client
+            .get(
+                self.api_base_url
+                    .join(&format!("/api/v2/collections/{slug}"))?,
+            )
+            .header(reqwest::header::USER_AGENT, OPENSEA_USER_AGENT);
+        if let Some(api_key) = &self.api_key {
+            request = request.header("x-api-key", api_key);
+        }
+        let response = request
+            .send()
+            .await
+            .context("failed to call OpenSea collections API")?
+            .error_for_status()
+            .context("OpenSea collections API returned HTTP error")?
+            .json::<OpenSeaCollectionResponse>()
+            .await
+            .context("failed to decode OpenSea collections response")?;
+
+        Ok(response
+            .contracts
+            .into_iter()
+            .filter_map(|contract| {
+                is_contract_address(&contract.address).then(|| CandidateContract {
+                    address: contract.address.to_ascii_lowercase(),
+                    score: 90,
+                    verified: true,
+                    source: "opensea-api".to_string(),
+                })
+            })
+            .collect())
     }
 }
 
@@ -454,7 +564,13 @@ impl EconomicalAbiResolver {
             sourcify,
             etherscan,
             blockscout,
+            bytecode: None,
         }
+    }
+
+    pub fn with_bytecode_fallback(mut self, chain: ChainReadBackend) -> Self {
+        self.bytecode = Some(BytecodeHeuristicAbiResolver::new(chain));
+        self
     }
 }
 
@@ -877,12 +993,21 @@ impl ContractResolver for OpenSeaHtmlContractResolver {
             UrlKind::OpenSeaCollection { slug } => slug,
             _ => return Ok(Vec::new()),
         };
-        let response = self
+
+        if let Ok(contracts) = self.resolve_contracts_via_api(slug).await {
+            if !contracts.is_empty() {
+                return Ok(contracts);
+            }
+        }
+
+        let mut request = self
             .client
-            .get(
-                self.base_url
-                    .join(&format!("/collection/{slug}/overview"))?,
-            )
+            .get(self.base_url.join(&format!("/collection/{slug}/overview"))?)
+            .header(reqwest::header::USER_AGENT, OPENSEA_USER_AGENT);
+        if let Some(api_key) = &self.api_key {
+            request = request.header("x-api-key", api_key);
+        }
+        let response = request
             .send()
             .await
             .context("failed to call OpenSea collection page")?
@@ -901,6 +1026,30 @@ impl ContractResolver for OpenSeaHtmlContractResolver {
                 source: "opensea-html".to_string(),
             })
             .collect())
+    }
+}
+
+#[async_trait]
+impl ContractResolver for CustomSiteContractResolver {
+    async fn resolve_contracts(&self, kind: &UrlKind) -> anyhow::Result<Vec<CandidateContract>> {
+        let url = match kind {
+            UrlKind::CustomSite { url } => url,
+            _ => return Ok(Vec::new()),
+        };
+        let response = self
+            .client
+            .get(url)
+            .header(reqwest::header::USER_AGENT, OPENSEA_USER_AGENT)
+            .send()
+            .await
+            .context("failed to fetch custom site page")?
+            .error_for_status()
+            .context("custom site page returned HTTP error")?
+            .text()
+            .await
+            .context("failed to read custom site page")?;
+
+        Ok(extract_custom_site_candidates(&response))
     }
 }
 
@@ -961,6 +1110,7 @@ impl AbiResolver for SourcifyAbiResolver {
                 self.base_url
                     .join(&format!("/server/v2/contract/{chain_id}/{address}"))?,
             )
+            .query(&[("fields", "abi")])
             .send()
             .await
             .context("failed to call Sourcify metadata API")?
@@ -972,7 +1122,7 @@ impl AbiResolver for SourcifyAbiResolver {
 
         Ok(ResolvedAbi {
             source: "SourcifyVerified".to_string(),
-            functions: abi_entries_to_functions(response.output.abi),
+            functions: abi_entries_to_functions(response.abi),
             is_proxy: false,
             implementation: None,
         })
@@ -1055,6 +1205,66 @@ impl AbiResolver for BlockscoutAbiResolver {
     }
 }
 
+const MINT_SIGNATURE_CANDIDATES: &[(&str, &[&str])] = &[
+    ("mint", &[]),
+    ("mint", &["uint256"]),
+    ("mint", &["uint256", "uint256"]),
+    ("publicMint", &[]),
+    ("publicMint", &["uint256"]),
+    ("publicMint", &["uint256", "bytes32[]"]),
+    ("mintPublic", &["uint256"]),
+    ("mintTo", &["address", "uint256"]),
+    ("safeMint", &["address"]),
+    ("safeMint", &["address", "uint256"]),
+    ("mintFor", &["address"]),
+    ("purchase", &["uint256"]),
+    ("buy", &["uint256"]),
+    ("claim", &["uint256"]),
+    ("claimTo", &["address", "uint256"]),
+];
+
+#[async_trait]
+impl AbiResolver for BytecodeHeuristicAbiResolver {
+    async fn resolve_abi(&self, address: &str, _chain_id: u64) -> anyhow::Result<ResolvedAbi> {
+        let code = self
+            .chain
+            .code(address)
+            .await
+            .context("failed to fetch contract bytecode")?;
+        let code = code.to_ascii_lowercase();
+        if code.len() <= 2 {
+            anyhow::bail!("contract {address} has no bytecode");
+        }
+
+        let functions: Vec<FunctionDescriptor> = MINT_SIGNATURE_CANDIDATES
+            .iter()
+            .filter_map(|(name, inputs)| {
+                let inputs: Vec<String> = inputs.iter().map(|input| input.to_string()).collect();
+                let selector = function_selector(name, &inputs);
+                let needle = selector.trim_start_matches("0x");
+                code.contains(needle).then(|| FunctionDescriptor {
+                    name: name.to_string(),
+                    selector,
+                    inputs,
+                    payable: true,
+                    visibility: "external".to_string(),
+                })
+            })
+            .collect();
+
+        if functions.is_empty() {
+            anyhow::bail!("bytecode heuristic found no mint-like selectors for {address}");
+        }
+
+        Ok(ResolvedAbi {
+            source: "BytecodeHeuristic".to_string(),
+            functions,
+            is_proxy: false,
+            implementation: None,
+        })
+    }
+}
+
 #[async_trait]
 impl AbiResolver for EconomicalAbiResolver {
     async fn resolve_abi(&self, address: &str, chain_id: u64) -> anyhow::Result<ResolvedAbi> {
@@ -1072,6 +1282,13 @@ impl AbiResolver for EconomicalAbiResolver {
 
         if let Some(blockscout) = &self.blockscout {
             match blockscout.resolve_abi(address, chain_id).await {
+                Ok(abi) => return Ok(abi),
+                Err(error) => last_error = error,
+            }
+        }
+
+        if let Some(bytecode) = &self.bytecode {
+            match bytecode.resolve_abi(address, chain_id).await {
                 Ok(abi) => return Ok(abi),
                 Err(error) => last_error = error,
             }
@@ -1142,6 +1359,145 @@ pub fn extract_opensea_collection_contract(html: &str) -> Option<String> {
         search_from = abs + needle.len();
     }
     None
+}
+
+const SENTINEL_ADDRESSES: &[&str] = &[
+    "0x0000000000000000000000000000000000000000",
+    "0x000000000000000000000000000000000000dead",
+    "0x0000000000000000000000000000000000000001",
+    "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+    "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+    "0xdac17f958d2ee523a2206206994597c13d831ec7",
+    "0x6b175474e89094c44da98b954eedeac495271d0f",
+];
+
+pub fn extract_custom_site_candidates(html: &str) -> Vec<CandidateContract> {
+    let lower = html.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut occurrences: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut index = 0usize;
+    while index + 42 <= bytes.len() {
+        if bytes[index] == b'0'
+            && bytes[index + 1] == b'x'
+            && bytes[index + 2..index + 42]
+                .iter()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            let candidate = &lower[index..index + 42];
+            if !SENTINEL_ADDRESSES.contains(&candidate) {
+                *occurrences.entry(candidate.to_string()).or_insert(0) += 1;
+            }
+            index += 42;
+        } else {
+            index += 1;
+        }
+    }
+
+    let mut candidates: Vec<CandidateContract> = occurrences
+        .into_iter()
+        .map(|(address, count)| {
+            let mut keyword_hits = 0u32;
+            let mut json_field_hits = 0u32;
+            let mut search_from = 0usize;
+            while let Some(found) = lower[search_from..].find(&address) {
+                let abs = search_from + found;
+                let window_start = abs.saturating_sub(120);
+                let window_end = (abs + 42 + 120).min(lower.len());
+                let window = &lower[window_start..window_end];
+                if ["mint", "drop", "sale", "contract"]
+                    .iter()
+                    .any(|keyword| window.contains(keyword))
+                {
+                    keyword_hits += 1;
+                }
+                let prefix_start = abs.saturating_sub(30);
+                let prefix = &lower[prefix_start..abs];
+                if prefix.contains("\"contractaddress\":\"")
+                    || prefix.contains("\"address\":\"")
+                    || prefix.contains("contract_address\":\"")
+                {
+                    json_field_hits += 1;
+                }
+                search_from = abs + address.len();
+                if search_from >= lower.len() {
+                    break;
+                }
+            }
+            let score = 40u32
+                + 15 * keyword_hits.min(2)
+                + 30 * json_field_hits.min(1)
+                + 4 * (count.min(5) as u32);
+            CandidateContract {
+                address,
+                score: score.min(95),
+                verified: false,
+                source: "custom-html".to_string(),
+            }
+        })
+        .collect();
+
+    candidates.sort_by(|left, right| {
+        right
+            .score
+            .cmp(&left.score)
+            .then_with(|| left.address.cmp(&right.address))
+    });
+    candidates.truncate(8);
+    candidates
+}
+
+#[derive(Debug, Clone)]
+pub enum AnyContractResolver {
+    Mock(MockContractResolver),
+    Direct(DirectContractResolver),
+    Reservoir(ReservoirContractResolver),
+    OpenSea(OpenSeaHtmlContractResolver),
+    CustomSite(CustomSiteContractResolver),
+    Hybrid(Box<HybridContractResolver<AnyContractResolver, AnyContractResolver>>),
+}
+
+impl AnyContractResolver {
+    pub fn hybrid(primary: Self, fallback: Self) -> Self {
+        Self::Hybrid(Box::new(HybridContractResolver::new(primary, fallback)))
+    }
+}
+
+#[async_trait]
+impl ContractResolver for AnyContractResolver {
+    async fn resolve_contracts(&self, kind: &UrlKind) -> anyhow::Result<Vec<CandidateContract>> {
+        match self {
+            Self::Mock(resolver) => resolver.resolve_contracts(kind).await,
+            Self::Direct(resolver) => resolver.resolve_contracts(kind).await,
+            Self::Reservoir(resolver) => resolver.resolve_contracts(kind).await,
+            Self::OpenSea(resolver) => resolver.resolve_contracts(kind).await,
+            Self::CustomSite(resolver) => resolver.resolve_contracts(kind).await,
+            Self::Hybrid(resolver) => resolver.resolve_contracts(kind).await,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum AnyAbiResolver {
+    Mock(MockAbiResolver),
+    Sourcify(SourcifyAbiResolver),
+    Etherscan(EtherscanAbiResolver),
+    Blockscout(BlockscoutAbiResolver),
+    Economical(Box<EconomicalAbiResolver>),
+    Bytecode(BytecodeHeuristicAbiResolver),
+}
+
+#[async_trait]
+impl AbiResolver for AnyAbiResolver {
+    async fn resolve_abi(&self, address: &str, chain_id: u64) -> anyhow::Result<ResolvedAbi> {
+        match self {
+            Self::Mock(resolver) => resolver.resolve_abi(address, chain_id).await,
+            Self::Sourcify(resolver) => resolver.resolve_abi(address, chain_id).await,
+            Self::Etherscan(resolver) => resolver.resolve_abi(address, chain_id).await,
+            Self::Blockscout(resolver) => resolver.resolve_abi(address, chain_id).await,
+            Self::Economical(resolver) => resolver.resolve_abi(address, chain_id).await,
+            Self::Bytecode(resolver) => resolver.resolve_abi(address, chain_id).await,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1354,11 +1710,9 @@ mod tests {
             when.method(GET)
                 .path(format!("/server/v2/contract/1/{MOCK_CONTRACT}"));
             then.status(200).json_body(serde_json::json!({
-                "output": {
-                    "abi": [
-                        {"type":"function","name":"mint","stateMutability":"payable","inputs":[{"type":"uint256"}]}
-                    ]
-                }
+                "abi": [
+                    {"type":"function","name":"mint","stateMutability":"payable","inputs":[{"type":"uint256"}]}
+                ]
             }));
         });
         let resolver = SourcifyAbiResolver::new(server.base_url()).unwrap();
@@ -1401,11 +1755,9 @@ mod tests {
             when.method(GET)
                 .path(format!("/server/v2/contract/1/{MOCK_CONTRACT}"));
             then.status(200).json_body(serde_json::json!({
-                "output": {
-                    "abi": [
-                        {"type":"function","name":"mint","stateMutability":"payable","inputs":[{"type":"uint256"}]}
-                    ]
-                }
+                "abi": [
+                    {"type":"function","name":"mint","stateMutability":"payable","inputs":[{"type":"uint256"}]}
+                ]
             }));
         });
         let etherscan = MockServer::start();
@@ -1689,6 +2041,42 @@ mod tests {
                 score: 80,
                 verified: false,
                 source: "opensea-html".to_string(),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn opensea_contract_resolver_prefers_collections_api() {
+        let server = MockServer::start();
+        let api_mock = server.mock(|when, then| {
+            when.method(GET).path("/api/v2/collections/example-drop");
+            then.status(200).json_body(serde_json::json!({
+                "collection": "example-drop",
+                "contracts": [
+                    {"address": "0xBD3531DA5CF5857E7CFAA92426877B022E612CF8", "chain": "ethereum"}
+                ]
+            }));
+        });
+        let resolver = OpenSeaHtmlContractResolver::new(server.base_url())
+            .unwrap()
+            .with_api_base_url(server.base_url())
+            .unwrap();
+
+        let contracts = resolver
+            .resolve_contracts(&UrlKind::OpenSeaCollection {
+                slug: "example-drop".to_string(),
+            })
+            .await
+            .unwrap();
+
+        api_mock.assert();
+        assert_eq!(
+            contracts,
+            vec![CandidateContract {
+                address: "0xbd3531da5cf5857e7cfaa92426877b022e612cf8".to_string(),
+                score: 90,
+                verified: true,
+                source: "opensea-api".to_string(),
             }]
         );
     }
@@ -2351,5 +2739,132 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.contains("Zora public sale is not active")));
+    }
+
+    #[test]
+    fn custom_site_extraction_ranks_context_candidate_higher() {
+        let html = r#"
+            <html><body>
+            <script>const marketplace = "0x1111111111111111111111111111111111111111";</script>
+            <div>Mint the drop by sending ETH to contract
+                0x2222222222222222222222222222222222222222</div>
+            <script>{"contractAddress":"0x3333333333333333333333333333333333333333"}</script>
+            <span>0x0000000000000000000000000000000000000000</span>
+            <span>0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2</span>
+            </body></html>
+        "#;
+
+        let candidates = extract_custom_site_candidates(html);
+
+        assert!(!candidates
+            .iter()
+            .any(|candidate| candidate.address
+                == "0x0000000000000000000000000000000000000000"));
+        assert!(!candidates
+            .iter()
+            .any(|candidate| candidate.address
+                == "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"));
+        assert_eq!(candidates.len(), 3);
+        assert_eq!(
+            candidates[0].address,
+            "0x3333333333333333333333333333333333333333"
+        );
+        assert!(candidates[0].score >= candidates[1].score);
+        assert!(candidates[1].score >= candidates[2].score);
+        assert!(candidates
+            .iter()
+            .all(|candidate| candidate.source == "custom-html"));
+    }
+
+    #[tokio::test]
+    async fn custom_site_resolver_fetches_page_and_extracts_candidates() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(GET).path("/mint");
+            then.status(200).body(
+                r#"<html><body><div>Public mint contract
+                   0x4444444444444444444444444444444444444444</div></body></html>"#,
+            );
+        });
+        let resolver = CustomSiteContractResolver::new();
+
+        let contracts = resolver
+            .resolve_contracts(&UrlKind::CustomSite {
+                url: format!("{}/mint", server.base_url()),
+            })
+            .await
+            .unwrap();
+
+        mock.assert();
+        assert_eq!(contracts.len(), 1);
+        assert_eq!(
+            contracts[0].address,
+            "0x4444444444444444444444444444444444444444"
+        );
+        assert_eq!(contracts[0].source, "custom-html");
+    }
+
+    #[tokio::test]
+    async fn bytecode_heuristic_resolver_finds_mint_selector() {
+        use rpc::MockChainReadProvider;
+
+        let chain = MockChainReadProvider::new();
+        chain.expect_code(
+            MOCK_CONTRACT,
+            "0x608060405263a0712d68600155600b600c600039600b6000f3",
+        );
+        let resolver = BytecodeHeuristicAbiResolver::new(chain.into());
+
+        let abi = resolver.resolve_abi(MOCK_CONTRACT, 11155111).await.unwrap();
+
+        assert_eq!(abi.source, "BytecodeHeuristic");
+        assert!(abi
+            .functions
+            .iter()
+            .any(|function| function.selector == "0xa0712d68"
+                && function.name == "mint"
+                && function.inputs == vec!["uint256".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn bytecode_heuristic_resolver_errors_without_bytecode() {
+        use rpc::MockChainReadProvider;
+
+        let chain = MockChainReadProvider::new();
+        let resolver = BytecodeHeuristicAbiResolver::new(chain.into());
+
+        let error = resolver
+            .resolve_abi(MOCK_CONTRACT, 11155111)
+            .await
+            .expect_err("no bytecode should fail");
+
+        assert!(error.to_string().contains("no bytecode"));
+    }
+
+    #[tokio::test]
+    async fn economical_abi_resolver_falls_back_to_bytecode_heuristic() {
+        use rpc::MockChainReadProvider;
+
+        let sourcify = MockServer::start();
+        sourcify.mock(|when, then| {
+            when.method(GET)
+                .path(format!("/server/v2/contract/11155111/{MOCK_CONTRACT}"));
+            then.status(404);
+        });
+        let chain = MockChainReadProvider::new();
+        chain.expect_code(
+            MOCK_CONTRACT,
+            "0x608060405263a0712d68600155600b600c600039600b6000f3",
+        );
+        let resolver = EconomicalAbiResolver::new(
+            SourcifyAbiResolver::new(sourcify.base_url()).unwrap(),
+            None,
+            None,
+        )
+        .with_bytecode_fallback(chain.into());
+
+        let abi = resolver.resolve_abi(MOCK_CONTRACT, 11155111).await.unwrap();
+
+        assert_eq!(abi.source, "BytecodeHeuristic");
     }
 }

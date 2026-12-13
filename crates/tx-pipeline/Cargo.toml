@@ -5,3 +5,26 @@ edition.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
+async-trait = { workspace = true }
+chrono = { workspace = true }
+mastermint_core = { package = "core", path = "../core" }
+hex = { workspace = true }
+mempool = { path = "../mempool" }
+rpc = { path = "../rpc" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha3 = { workspace = true }
+store = { path = "../store" }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+wallet = { path = "../wallet" }
+
+[dev-dependencies]
+criterion = { workspace = true }
+orchestrator = { path = "../orchestrator" }
+
+[[bench]]
+name = "calldata"
+harness = false

@@ -8,13 +8,15 @@ anyhow = { workspace = true }
 axum = { workspace = true }
 chrono = { workspace = true }
 detection = { path = "../detection" }
+gas-oracle = { path = "../gas-oracle" }
 rpc = { path = "../rpc" }
 serde = { workspace = true }
+serde_json = { workspace = true }
 store = { path = "../store" }
 tokio = { workspace = true }
+tokio-stream = { workspace = true }
 tower-http = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
 tower = { workspace = true }
