@@ -26,8 +26,8 @@ use engine::{
 };
 use iced::keyboard;
 use iced::widget::{
-    Canvas, Space, button, column, container, pick_list, row, scrollable, svg, text, text_input,
-    toggler, tooltip,
+    Canvas, Space, button, column, container, image, pick_list, row, scrollable, svg, text,
+    text_input, toggler, tooltip,
 };
 use iced::{Alignment, Color, Element, Length, Size, Subscription, Task, Theme, window};
 use iced_aw::Spinner;
@@ -56,6 +56,22 @@ use crate::theme::{
 const DEFAULT_GITHUB_REPO: &str = "masterputra169/MasterMint";
 const APP_ICON_RGBA_64: &[u8] = include_bytes!("../assets/icon_64.rgba");
 const BRAND_LOGO_SVG: &[u8] = include_bytes!("../assets/logo_mark.svg");
+const GUIDE_4STEPS_PNG: &[u8] = include_bytes!("../../../assets/guide-4steps.png");
+const GUIDE_SAFETY_PNG: &[u8] = include_bytes!("../../../assets/guide-safety.png");
+const GUIDE_TESTNET_PNG: &[u8] = include_bytes!("../../../assets/guide-testnet.png");
+const GUIDE_MODES_PNG: &[u8] = include_bytes!("../../../assets/guide-modes.png");
+
+fn guide_image(bytes: &'static [u8]) -> Element<'static, Message> {
+    container(
+        image(image::Handle::from_bytes(bytes))
+            .width(Length::Fill)
+            .content_fit(iced::ContentFit::Contain),
+    )
+    .width(Length::Fill)
+    .style(card_style)
+    .clip(true)
+    .into()
+}
 
 fn app_window_icon() -> Option<window::Icon> {
     window::icon::from_rgba(APP_ICON_RGBA_64.to_vec(), 64, 64).ok()
@@ -4864,9 +4880,21 @@ impl MasterMintApp {
             ],
         );
 
-        let content = column![header, quickstart, testnet, safety, pro_mode, cli, glossary]
-            .spacing(16)
-            .max_width(920.0);
+        let content = column![
+            header,
+            guide_image(GUIDE_4STEPS_PNG),
+            quickstart,
+            guide_image(GUIDE_TESTNET_PNG),
+            testnet,
+            guide_image(GUIDE_SAFETY_PNG),
+            safety,
+            guide_image(GUIDE_MODES_PNG),
+            pro_mode,
+            cli,
+            glossary,
+        ]
+        .spacing(16)
+        .max_width(980.0);
 
         container(content)
             .width(Length::Fill)

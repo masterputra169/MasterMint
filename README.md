@@ -40,6 +40,12 @@
 - **CLI & AI Agent Support (MCP)**
   - `mastermint.exe` provides full JSON-formatted CLI automation and **30 MCP tools** over stdio JSON-RPC (`mastermint mcp serve`).
 
+## Visual Beginner Guide
+
+New to NFT minting? Open the full illustrated walkthrough in **[docs/GUIDE.md](docs/GUIDE.md)** (also built directly into the app's **Guide** tab).
+
+![Simple Mode 4-Step Workflow](assets/guide-4steps.png)
+
 ## Quick Start (Prebuilt Windows Binaries)
 
 Download the latest release from [GitHub Releases](https://github.com/masterputra169/MasterMint/releases/latest):

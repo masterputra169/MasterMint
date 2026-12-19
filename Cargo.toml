@@ -53,7 +53,7 @@ futures-util = "0.3"
 hex = "0.4"
 hmac = "0.12"
 httpmock = "0.7"
-iced = { version = "0.14.0", features = ["tokio", "advanced", "wgpu", "canvas", "svg"] }
+iced = { version = "0.14.0", features = ["tokio", "advanced", "wgpu", "canvas", "svg", "image"] }
 k256 = "0.13"
 keyring = "3"
 pbkdf2 = "0.12"
