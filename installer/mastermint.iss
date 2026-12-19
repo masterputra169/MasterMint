@@ -8,6 +8,7 @@ DefaultDirName={localappdata}\Programs\MasterMint
 DefaultGroupName=MasterMint
 OutputDir=..\dist
 OutputBaseFilename=MasterMint-Setup-Inno
+SetupIconFile=..\assets\mastermint.ico
 Compression=lzma2/max
 SolidCompression=yes
 PrivilegesRequired=lowest
