@@ -1,6 +1,12 @@
+pub mod pool;
+pub use pool::{
+    EndpointHealth, RpcEndpointConfig, RpcPool, WsBlockHead, WsEvent, spawn_ws_logs_stream,
+    spawn_ws_stream,
+};
+
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
     Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
 };
 
 use anyhow::Context;
@@ -49,6 +55,14 @@ pub trait ChainReadProvider: Send + Sync {
         Ok(None)
     }
 
+    async fn transaction_by_hash(
+        &self,
+        tx_hash: &str,
+    ) -> anyhow::Result<Option<serde_json::Value>> {
+        let _ = tx_hash;
+        Ok(None)
+    }
+
     async fn transaction_count(&self, address: &str) -> anyhow::Result<u64> {
         let _ = address;
         Ok(0)
@@ -61,6 +75,42 @@ pub trait ChainReadProvider: Send + Sync {
     ) -> anyhow::Result<RawFeeHistory> {
         let _ = (block_count, reward_percentiles);
         anyhow::bail!("fee history unavailable")
+    }
+
+    async fn get_balance(&self, address: &str) -> anyhow::Result<u128> {
+        let _ = address;
+        Ok(0)
+    }
+
+    async fn estimate_gas(
+        &self,
+        from: Option<&str>,
+        to: &str,
+        value_wei: u128,
+        data: &str,
+    ) -> anyhow::Result<u64> {
+        let _ = (from, to, value_wei, data);
+        Ok(210_000)
+    }
+
+    async fn eth_call_with_from(
+        &self,
+        from: Option<&str>,
+        to: &str,
+        value_wei: u128,
+        data: &str,
+    ) -> anyhow::Result<String> {
+        let _ = (from, value_wei);
+        self.eth_call(to, data).await
+    }
+
+    async fn storage_at(&self, address: &str, slot: &str) -> anyhow::Result<String> {
+        let _ = (address, slot);
+        Ok(format!("0x{}", "0".repeat(64)))
+    }
+
+    async fn chain_id(&self) -> anyhow::Result<u64> {
+        Ok(1)
     }
 }
 
@@ -232,6 +282,7 @@ impl ChainReadProvider for MockChainReadProvider {
             .expect("mock chain count expectations poisoned");
         Ok(guard
             .iter()
+            .rev()
             .find(|(expected, _)| *expected == normalized)
             .map(|(_, count)| *count)
             .unwrap_or(0))
@@ -277,6 +328,8 @@ struct JsonRpcResponse {
 struct JsonRpcErrorBody {
     code: i64,
     message: String,
+    #[serde(default)]
+    data: Option<serde_json::Value>,
 }
 
 impl From<JsonRpcProvider> for ChainReadBackend {
@@ -343,6 +396,19 @@ impl ChainReadProvider for JsonRpcProvider {
         }
     }
 
+    async fn transaction_by_hash(
+        &self,
+        tx_hash: &str,
+    ) -> anyhow::Result<Option<serde_json::Value>> {
+        let params = serde_json::json!([tx_hash]);
+        let result = json_rpc_call(self, "eth_getTransactionByHash", params).await?;
+        if result.is_null() {
+            Ok(None)
+        } else {
+            Ok(Some(result))
+        }
+    }
+
     async fn code(&self, address: &str) -> anyhow::Result<String> {
         let params = serde_json::json!([address, "latest"]);
         let result = json_rpc_call(self, "eth_getCode", params).await?;
@@ -358,11 +424,8 @@ impl ChainReadProvider for JsonRpcProvider {
         block_count: u64,
         reward_percentiles: &[f64],
     ) -> anyhow::Result<RawFeeHistory> {
-        let params = serde_json::json!([
-            format!("0x{block_count:x}"),
-            "latest",
-            reward_percentiles,
-        ]);
+        let params =
+            serde_json::json!([format!("0x{block_count:x}"), "latest", reward_percentiles,]);
         let result = json_rpc_call(self, "eth_feeHistory", params).await?;
         parse_fee_history(&result)
     }
@@ -376,6 +439,92 @@ impl ChainReadProvider for JsonRpcProvider {
         parse_hex_u128(hex)
             .map(|count| count as u64)
             .context("eth_getTransactionCount returned an invalid count")
+    }
+
+    async fn get_balance(&self, address: &str) -> anyhow::Result<u128> {
+        let params = serde_json::json!([address, "latest"]);
+        let result = json_rpc_call(self, "eth_getBalance", params).await?;
+        let hex = result
+            .as_str()
+            .context("eth_getBalance result was not a string")?;
+        parse_hex_u128(hex).context("eth_getBalance returned invalid hex")
+    }
+
+    async fn estimate_gas(
+        &self,
+        from: Option<&str>,
+        to: &str,
+        value_wei: u128,
+        data: &str,
+    ) -> anyhow::Result<u64> {
+        let mut obj = serde_json::Map::new();
+        if let Some(sender) = from {
+            obj.insert("from".into(), serde_json::json!(sender));
+        }
+        obj.insert("to".into(), serde_json::json!(to));
+        if value_wei > 0 {
+            obj.insert(
+                "value".into(),
+                serde_json::json!(format!("0x{value_wei:x}")),
+            );
+        }
+        if !data.is_empty() && data != "0x" {
+            obj.insert("data".into(), serde_json::json!(data));
+        }
+        let params = serde_json::json!([serde_json::Value::Object(obj)]);
+        let result = json_rpc_call(self, "eth_estimateGas", params).await?;
+        let hex = result
+            .as_str()
+            .context("eth_estimateGas result was not a string")?;
+        parse_hex_u128(hex)
+            .map(|g| g as u64)
+            .context("eth_estimateGas returned invalid hex")
+    }
+
+    async fn eth_call_with_from(
+        &self,
+        from: Option<&str>,
+        to: &str,
+        value_wei: u128,
+        data: &str,
+    ) -> anyhow::Result<String> {
+        let mut obj = serde_json::Map::new();
+        if let Some(sender) = from {
+            obj.insert("from".into(), serde_json::json!(sender));
+        }
+        obj.insert("to".into(), serde_json::json!(to));
+        if value_wei > 0 {
+            obj.insert(
+                "value".into(),
+                serde_json::json!(format!("0x{value_wei:x}")),
+            );
+        }
+        obj.insert("data".into(), serde_json::json!(data));
+        let params = serde_json::json!([serde_json::Value::Object(obj), "latest"]);
+        let result = json_rpc_call(self, "eth_call", params).await?;
+        Ok(result
+            .as_str()
+            .context("eth_call result was not a string")?
+            .to_string())
+    }
+
+    async fn storage_at(&self, address: &str, slot: &str) -> anyhow::Result<String> {
+        let params = serde_json::json!([address, slot, "latest"]);
+        let result = json_rpc_call(self, "eth_getStorageAt", params).await?;
+        Ok(result
+            .as_str()
+            .context("eth_getStorageAt result was not a string")?
+            .to_string())
+    }
+
+    async fn chain_id(&self) -> anyhow::Result<u64> {
+        let result = json_rpc_call(self, "eth_chainId", serde_json::json!([])).await?;
+        let hex = result
+            .as_str()
+            .context("eth_chainId result was not a string")?;
+        parse_hex_u128(hex)
+            .map(|id| id as u64)
+            .context("eth_chainId returned invalid hex")
     }
 }
 
@@ -506,6 +655,19 @@ async fn json_rpc_call(
         .await
         .context("failed to decode JSON-RPC response")?;
     if let Some(error) = response.error {
+        if let Some(hex_data) = error
+            .data
+            .as_ref()
+            .and_then(|v| v.as_str())
+            .filter(|s| s.starts_with("0x") && s.len() > 2)
+        {
+            anyhow::bail!(
+                "JSON-RPC error {}: {} (data: {})",
+                error.code,
+                error.message,
+                hex_data
+            );
+        }
         anyhow::bail!("JSON-RPC error {}: {}", error.code, error.message);
     }
     response.result.context("JSON-RPC response missing result")
@@ -514,6 +676,7 @@ async fn json_rpc_call(
 #[derive(Clone, Debug)]
 pub enum ChainReadBackend {
     JsonRpc(JsonRpcProvider),
+    Pool(crate::pool::RpcPool),
     Mock(MockChainReadProvider),
 }
 
@@ -522,7 +685,22 @@ impl ChainReadProvider for ChainReadBackend {
     async fn eth_call(&self, to: &str, data: &str) -> anyhow::Result<String> {
         match self {
             Self::JsonRpc(provider) => provider.eth_call(to, data).await,
+            Self::Pool(pool) => pool.eth_call(to, data).await,
             Self::Mock(provider) => provider.eth_call(to, data).await,
+        }
+    }
+
+    async fn eth_call_with_from(
+        &self,
+        from: Option<&str>,
+        to: &str,
+        value_wei: u128,
+        data: &str,
+    ) -> anyhow::Result<String> {
+        match self {
+            Self::JsonRpc(provider) => provider.eth_call_with_from(from, to, value_wei, data).await,
+            Self::Pool(pool) => pool.eth_call_with_from(from, to, value_wei, data).await,
+            Self::Mock(provider) => provider.eth_call_with_from(from, to, value_wei, data).await,
         }
     }
 
@@ -532,13 +710,26 @@ impl ChainReadProvider for ChainReadBackend {
     ) -> anyhow::Result<Option<serde_json::Value>> {
         match self {
             Self::JsonRpc(provider) => provider.transaction_receipt(tx_hash).await,
+            Self::Pool(pool) => pool.transaction_receipt(tx_hash).await,
             Self::Mock(provider) => provider.transaction_receipt(tx_hash).await,
+        }
+    }
+
+    async fn transaction_by_hash(
+        &self,
+        tx_hash: &str,
+    ) -> anyhow::Result<Option<serde_json::Value>> {
+        match self {
+            Self::JsonRpc(provider) => provider.transaction_by_hash(tx_hash).await,
+            Self::Pool(pool) => pool.transaction_by_hash(tx_hash).await,
+            Self::Mock(provider) => provider.transaction_by_hash(tx_hash).await,
         }
     }
 
     async fn code(&self, address: &str) -> anyhow::Result<String> {
         match self {
             Self::JsonRpc(provider) => provider.code(address).await,
+            Self::Pool(pool) => pool.code(address).await,
             Self::Mock(provider) => provider.code(address).await,
         }
     }
@@ -550,6 +741,7 @@ impl ChainReadProvider for ChainReadBackend {
     ) -> anyhow::Result<RawFeeHistory> {
         match self {
             Self::JsonRpc(provider) => provider.fee_history(block_count, reward_percentiles).await,
+            Self::Pool(pool) => pool.fee_history(block_count, reward_percentiles).await,
             Self::Mock(provider) => provider.fee_history(block_count, reward_percentiles).await,
         }
     }
@@ -557,7 +749,46 @@ impl ChainReadProvider for ChainReadBackend {
     async fn transaction_count(&self, address: &str) -> anyhow::Result<u64> {
         match self {
             Self::JsonRpc(provider) => provider.transaction_count(address).await,
+            Self::Pool(pool) => pool.transaction_count(address).await,
             Self::Mock(provider) => provider.transaction_count(address).await,
+        }
+    }
+
+    async fn estimate_gas(
+        &self,
+        from: Option<&str>,
+        to: &str,
+        value_wei: u128,
+        data: &str,
+    ) -> anyhow::Result<u64> {
+        match self {
+            Self::JsonRpc(provider) => provider.estimate_gas(from, to, value_wei, data).await,
+            Self::Pool(pool) => pool.estimate_gas(from, to, value_wei, data).await,
+            Self::Mock(provider) => provider.estimate_gas(from, to, value_wei, data).await,
+        }
+    }
+
+    async fn get_balance(&self, address: &str) -> anyhow::Result<u128> {
+        match self {
+            Self::JsonRpc(provider) => provider.get_balance(address).await,
+            Self::Pool(pool) => pool.get_balance(address).await,
+            Self::Mock(provider) => provider.get_balance(address).await,
+        }
+    }
+
+    async fn storage_at(&self, address: &str, slot: &str) -> anyhow::Result<String> {
+        match self {
+            Self::JsonRpc(provider) => provider.storage_at(address, slot).await,
+            Self::Pool(pool) => pool.storage_at(address, slot).await,
+            Self::Mock(provider) => provider.storage_at(address, slot).await,
+        }
+    }
+
+    async fn chain_id(&self) -> anyhow::Result<u64> {
+        match self {
+            Self::JsonRpc(provider) => provider.chain_id().await,
+            Self::Pool(pool) => pool.chain_id().await,
+            Self::Mock(provider) => provider.chain_id().await,
         }
     }
 }
@@ -643,9 +874,16 @@ mod tests {
     async fn mock_broadcaster_rejects_invalid_payload() {
         let broadcaster = MockRawTxBroadcaster::new();
 
-        let error = broadcaster.send_raw_transaction("0x12g4").await.unwrap_err();
+        let error = broadcaster
+            .send_raw_transaction("0x12g4")
+            .await
+            .unwrap_err();
 
-        assert!(error.to_string().contains("invalid raw transaction payload"));
+        assert!(
+            error
+                .to_string()
+                .contains("invalid raw transaction payload")
+        );
     }
 
     #[tokio::test]
@@ -660,7 +898,10 @@ mod tests {
 
         let expected = chain.fee_history(2, &[50.0]).await.unwrap();
         assert_eq!(expected.oldest_block, 100);
-        assert_eq!(expected.base_fee_per_gas, vec![1_000_000_000, 2_000_000_000]);
+        assert_eq!(
+            expected.base_fee_per_gas,
+            vec![1_000_000_000, 2_000_000_000]
+        );
 
         let fallback = chain.fee_history(2, &[50.0]).await.unwrap();
         assert_eq!(fallback, RawFeeHistory::default());
@@ -692,5 +933,24 @@ mod tests {
         assert_eq!(history.base_fee_per_gas, vec![1_000_000_000, 1_000_000_001]);
         assert_eq!(history.gas_used_ratio, vec![0.5, 0.75]);
         assert_eq!(history.reward, vec![vec![1_500_000_000]]);
+    }
+
+    #[tokio::test]
+    async fn chain_read_backend_delegates_chain_id() {
+        use httpmock::{Method::POST, MockServer};
+
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST)
+                .path("/")
+                .json_body_partial(r#"{"method":"eth_chainId"}"#);
+            then.status(200).json_body(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": "0x2105"
+            }));
+        });
+        let backend = ChainReadBackend::JsonRpc(JsonRpcProvider::new(server.base_url()).unwrap());
+        assert_eq!(backend.chain_id().await.unwrap(), 8453);
     }
 }

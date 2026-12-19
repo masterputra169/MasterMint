@@ -1,4 +1,4 @@
-use tracing_subscriber::{fmt, EnvFilter};
+use tracing_subscriber::{EnvFilter, fmt};
 
 pub fn init(env_filter: Option<&str>) {
     let filter = EnvFilter::try_from_env(env_filter.unwrap_or("RUST_LOG"))

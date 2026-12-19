@@ -61,12 +61,17 @@ fn tail<T: Clone>(values: &[T], max_window: usize) -> Vec<T> {
 
 pub fn predicted_next_base_fee(history: &FeeHistory) -> u128 {
     let base_fee = history.base_fee_per_gas.last().copied().unwrap_or(0);
+    // Standard EIP-1559 `eth_feeHistory` returns `baseFeePerGas` with `blockCount + 1` entries,
+    // where the last entry is already the next block's predicted base fee.
+    if history.base_fee_per_gas.len() > history.gas_used_ratio.len() {
+        return base_fee;
+    }
     let gas_used_ratio = history
         .gas_used_ratio
         .last()
         .copied()
         .unwrap_or(0.5)
-        .clamp(0.0, 2.0);
+        .clamp(0.0, 1.0);
     let factor = 0.875 + 0.25 * gas_used_ratio;
     (base_fee as f64 * factor).round() as u128
 }
@@ -128,47 +133,64 @@ impl<R: ChainReadProvider + Clone> RollingGasOracle<R> {
         history.reward.iter().flatten().copied().collect()
     }
 
-    fn compute(history: &FeeHistory, mode: GasMode) -> GasPrice {
+    fn compute(history: &FeeHistory, mode: GasMode) -> anyhow::Result<GasPrice> {
         let base_fee = history.base_fee_per_gas.last().copied().unwrap_or(0);
         let predicted_base_fee = predicted_next_base_fee(history);
 
         match mode {
             GasMode::Conservative => {
-                let priority = Self::percentile(&Self::rewards_flat(history), 70.0).unwrap_or(2_000_000_000);
-                GasPrice {
-                    max_fee_per_gas: base_fee.saturating_mul(2).saturating_add(priority),
+                let priority =
+                    Self::percentile(&Self::rewards_flat(history), 25.0).unwrap_or(1_000_000_000);
+                let max_fee_per_gas =
+                    (predicted_base_fee.saturating_mul(125) / 100).saturating_add(priority);
+                Ok(GasPrice {
+                    max_fee_per_gas,
                     max_priority_fee_per_gas: priority,
                     base_fee,
                     predicted_base_fee,
-                }
+                })
             }
             GasMode::Auto => {
-                let priority = Self::percentile(&Self::rewards_flat(history), 50.0).unwrap_or(2_000_000_000);
-                GasPrice {
-                    max_fee_per_gas: base_fee.saturating_add(priority).saturating_add(1_000_000_000),
+                let priority =
+                    Self::percentile(&Self::rewards_flat(history), 50.0).unwrap_or(2_000_000_000);
+                let max_fee_per_gas =
+                    (predicted_base_fee.saturating_mul(150) / 100).saturating_add(priority);
+                Ok(GasPrice {
+                    max_fee_per_gas,
                     max_priority_fee_per_gas: priority,
                     base_fee,
                     predicted_base_fee,
-                }
+                })
             }
             GasMode::Aggressive => {
-                let priority = Self::percentile(&Self::rewards_flat(history), 90.0).unwrap_or(5_000_000_000);
-                GasPrice {
-                    max_fee_per_gas: base_fee.saturating_mul(2).saturating_add(priority).saturating_add(2_000_000_000),
+                let priority =
+                    Self::percentile(&Self::rewards_flat(history), 90.0).unwrap_or(5_000_000_000);
+                Ok(GasPrice {
+                    max_fee_per_gas: predicted_base_fee
+                        .saturating_mul(2)
+                        .saturating_add(priority)
+                        .saturating_add(2_000_000_000),
                     max_priority_fee_per_gas: priority,
                     base_fee,
                     predicted_base_fee,
-                }
+                })
             }
             GasMode::Custom {
                 max_fee_per_gas,
                 max_priority_fee_per_gas,
-            } => GasPrice {
-                max_fee_per_gas,
-                max_priority_fee_per_gas,
-                base_fee,
-                predicted_base_fee,
-            },
+            } => {
+                if max_priority_fee_per_gas > max_fee_per_gas {
+                    anyhow::bail!(
+                        "custom max_priority_fee_per_gas ({max_priority_fee_per_gas}) exceeds max_fee_per_gas ({max_fee_per_gas})"
+                    );
+                }
+                Ok(GasPrice {
+                    max_fee_per_gas,
+                    max_priority_fee_per_gas,
+                    base_fee,
+                    predicted_base_fee,
+                })
+            }
         }
     }
 }
@@ -177,33 +199,36 @@ impl<R: ChainReadProvider + Clone> RollingGasOracle<R> {
 impl<R: ChainReadProvider + Clone> GasOracle for RollingGasOracle<R> {
     async fn current_gas_price(&self) -> anyhow::Result<GasPrice> {
         let history = self.fee_history.read().await;
-        Ok(Self::compute(&history, self.mode))
+        Self::compute(&history, self.mode)
     }
 
     async fn preview_gas_price(&self, mode: GasMode) -> anyhow::Result<GasPrice> {
         let history = self.fee_history.read().await;
-        Ok(Self::compute(&history, mode))
+        Self::compute(&history, mode)
     }
 
     async fn update_fee_history(&mut self) -> anyhow::Result<()> {
         let now = Instant::now();
         {
             let last = self.last_update.read().await;
-            if let Some(last_time) = *last {
-                if now.duration_since(last_time) < self.min_interval {
-                    return Ok(());
-                }
+            if let Some(last_time) = *last
+                && now.duration_since(last_time) < self.min_interval
+            {
+                return Ok(());
             }
         }
 
         let raw = self
             .chain
-            .fee_history(self.max_window as u64, &[25.0, 50.0, 75.0])
+            .fee_history(self.max_window as u64, &[25.0, 50.0, 75.0, 90.0])
             .await?;
 
         let mut history = self.fee_history.write().await;
         *history = FeeHistory::from_raw(raw, self.max_window);
-        debug!(base_fee = history.base_fee_per_gas.last(), "fee history updated");
+        debug!(
+            base_fee = history.base_fee_per_gas.last(),
+            "fee history updated"
+        );
 
         *self.last_update.write().await = Some(now);
         Ok(())
@@ -260,7 +285,10 @@ impl CompetitorTracker {
             .observations
             .lock()
             .expect("competitor tracker poisoned");
-        guard.iter().map(|observation| observation.priority_fee).max()
+        guard
+            .iter()
+            .map(|observation| observation.priority_fee)
+            .max()
     }
 
     pub fn observations(&self) -> Vec<CompetitorObservation> {
@@ -306,9 +334,18 @@ mod tests {
     #[test]
     fn percentile_returns_correct_value() {
         let values = vec![1u128, 2, 3, 4, 5];
-        assert_eq!(RollingGasOracle::<MockChainReadProvider>::percentile(&values, 50.0), Some(3));
-        assert_eq!(RollingGasOracle::<MockChainReadProvider>::percentile(&values, 100.0), Some(5));
-        assert_eq!(RollingGasOracle::<MockChainReadProvider>::percentile(&[], 50.0), None);
+        assert_eq!(
+            RollingGasOracle::<MockChainReadProvider>::percentile(&values, 50.0),
+            Some(3)
+        );
+        assert_eq!(
+            RollingGasOracle::<MockChainReadProvider>::percentile(&values, 100.0),
+            Some(5)
+        );
+        assert_eq!(
+            RollingGasOracle::<MockChainReadProvider>::percentile(&[], 50.0),
+            None
+        );
     }
 
     #[test]
@@ -369,7 +406,10 @@ mod tests {
         let mut oracle = RollingGasOracle::new(chain, GasMode::Auto);
         oracle.update_fee_history().await.unwrap();
 
-        let conservative = oracle.preview_gas_price(GasMode::Conservative).await.unwrap();
+        let conservative = oracle
+            .preview_gas_price(GasMode::Conservative)
+            .await
+            .unwrap();
         let aggressive = oracle.preview_gas_price(GasMode::Aggressive).await.unwrap();
 
         assert!(aggressive.max_fee_per_gas > conservative.max_fee_per_gas);
@@ -414,6 +454,60 @@ mod tests {
         assert_eq!(predicted_next_base_fee(&full), 1_125_000_000);
         assert_eq!(predicted_next_base_fee(&empty), 875_000_000);
         assert_eq!(predicted_next_base_fee(&half), 1_000_000_000);
+
+        // Ratio > 1.0 clamps to 1.0 (max +12.5% per EIP-1559)
+        let over_ratio = FeeHistory {
+            base_fee_per_gas: vec![1_000_000_000],
+            gas_used_ratio: vec![2.5],
+            reward: vec![],
+        };
+        assert_eq!(predicted_next_base_fee(&over_ratio), 1_125_000_000);
+
+        // Standard eth_feeHistory has N+1 base fees: last() is already the next block's base fee
+        let standard = FeeHistory {
+            base_fee_per_gas: vec![1_000_000_000, 1_125_000_000],
+            gas_used_ratio: vec![1.0],
+            reward: vec![],
+        };
+        assert_eq!(predicted_next_base_fee(&standard), 1_125_000_000);
+    }
+
+    #[tokio::test]
+    async fn mode_ordering_and_custom_fee_validation() {
+        let chain = MockChainReadProvider::new();
+        chain.expect_fee_history(RawFeeHistory {
+            oldest_block: 500,
+            base_fee_per_gas: vec![20_000_000_000, 22_000_000_000],
+            gas_used_ratio: vec![0.9],
+            reward: vec![vec![
+                1_000_000_000,
+                2_000_000_000,
+                3_000_000_000,
+                5_000_000_000,
+            ]],
+        });
+        let mut oracle = RollingGasOracle::new(chain, GasMode::Auto);
+        oracle.update_fee_history().await.unwrap();
+
+        let conservative = oracle
+            .preview_gas_price(GasMode::Conservative)
+            .await
+            .unwrap();
+        let auto = oracle.preview_gas_price(GasMode::Auto).await.unwrap();
+        let aggressive = oracle.preview_gas_price(GasMode::Aggressive).await.unwrap();
+
+        assert!(conservative.max_fee_per_gas <= auto.max_fee_per_gas);
+        assert!(auto.max_fee_per_gas <= aggressive.max_fee_per_gas);
+        assert!(conservative.max_priority_fee_per_gas <= auto.max_priority_fee_per_gas);
+        assert!(auto.max_priority_fee_per_gas <= aggressive.max_priority_fee_per_gas);
+
+        let invalid_custom = oracle
+            .preview_gas_price(GasMode::Custom {
+                max_fee_per_gas: 1_000_000_000,
+                max_priority_fee_per_gas: 2_000_000_000,
+            })
+            .await;
+        assert!(invalid_custom.is_err());
     }
 
     #[test]

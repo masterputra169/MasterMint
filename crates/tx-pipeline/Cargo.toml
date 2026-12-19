@@ -4,17 +4,20 @@ version = "0.1.0"
 edition.workspace = true
 
 [dependencies]
+alloy-dyn-abi = { workspace = true }
+alloy-json-abi = { workspace = true }
+alloy-primitives = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
-mastermint_core = { package = "core", path = "../core" }
 hex = { workspace = true }
+mastermint_core = { package = "core", path = "../core" }
 mempool = { path = "../mempool" }
 rpc = { path = "../rpc" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha3 = { workspace = true }
-store = { path = "../store" }
+storage = { path = "../storage" }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -23,7 +26,6 @@ wallet = { path = "../wallet" }
 
 [dev-dependencies]
 criterion = { workspace = true }
-orchestrator = { path = "../orchestrator" }
 
 [[bench]]
 name = "calldata"

@@ -1,6 +1,6 @@
 use rpc::ChainReadProvider;
 
-use crate::{abi::pad_address_arg, function_selector, FunctionDescriptor, ResolvedAbi};
+use crate::{FunctionDescriptor, ResolvedAbi, abi::pad_address_arg, function_selector};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThirdwebTarget {
@@ -163,10 +163,31 @@ fn decode_claim_condition(hex: &str) -> Option<ClaimCondition> {
     if body.len() < 64 * 8 {
         return None;
     }
-    let quantity_limit_word = read_word(body, 3)?;
-    let merkle_word = read_word(body, 4)?;
-    let price_word = read_word(body, 5)?;
-    let currency_word = read_word(body, 6)?;
+    // Thirdweb's ClaimCondition struct contains dynamic `string metadata`, so
+    // `getClaimConditionById(uint256)` ABI-encodes a leading 32-byte tuple head offset (0x20).
+    let base = read_word(body, 0)
+        .and_then(|w| {
+            if !w[..48].chars().all(|c| c == '0') {
+                return None;
+            }
+            let offset_bytes = usize::from_str_radix(&w[48..64], 16).ok()?;
+            let offset_words = offset_bytes / 32;
+            if offset_bytes >= 32
+                && offset_bytes % 32 == 0
+                && offset_words <= 4
+                && body.len() >= (offset_words + 7) * 64
+            {
+                Some(offset_words)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+
+    let quantity_limit_word = read_word(body, base + 3)?;
+    let merkle_word = read_word(body, base + 4)?;
+    let price_word = read_word(body, base + 5)?;
+    let currency_word = read_word(body, base + 6)?;
 
     let quantity_limit_per_wallet = u128::from_str_radix(quantity_limit_word, 16)
         .ok()
@@ -225,4 +246,43 @@ fn bytes_to_decimal_string(bytes: &[u8]) -> String {
 #[allow(dead_code)]
 fn pad_address(address: &str) -> String {
     pad_address_arg(address)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_claim_condition_skips_dynamic_tuple_head_offset() {
+        // Real on-chain `getClaimConditionById(uint256)` ABI output:
+        // word 0: 0x20 (32-byte dynamic tuple offset)
+        // tuple[0]: startTimestamp
+        // tuple[1]: maxClaimableSupply
+        // tuple[2]: supplyClaimed
+        // tuple[3]: quantityLimitPerWallet = 5
+        // tuple[4]: merkleRoot = 0x00..00 (public!)
+        // tuple[5]: pricePerToken = 10000000000000000 (0.01 ETH)
+        // tuple[6]: currency = 0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee (native ETH)
+        // tuple[7]: metadata string offset
+        let mut buf = String::from("0x");
+        buf.push_str(&format!("{:064x}", 32u64)); // word 0: dynamic tuple head offset
+        buf.push_str(&format!("{:064x}", 1_700_000_000u64)); // startTimestamp
+        buf.push_str(&format!("{:064x}", 1000u64)); // maxClaimableSupply
+        buf.push_str(&format!("{:064x}", 12u64)); // supplyClaimed
+        buf.push_str(&format!("{:064x}", 5u64)); // quantityLimitPerWallet
+        buf.push_str(&"0".repeat(64)); // merkleRoot (zero -> public)
+        buf.push_str(&format!("{:064x}", 10_000_000_000_000_000u128)); // pricePerToken
+        buf.push_str(&format!(
+            "{}{}",
+            "0".repeat(24),
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        )); // currency
+        buf.push_str(&format!("{:064x}", 256u64)); // metadata offset
+
+        let cond = decode_claim_condition(&buf).expect("should decode dynamic tuple");
+        assert_eq!(cond.quantity_limit_per_wallet, Some(5));
+        assert_eq!(cond.merkle_root.as_deref(), Some(ZERO_BYTES32));
+        assert_eq!(cond.price_per_token.as_deref(), Some("10000000000000000"));
+        assert_eq!(cond.currency.as_deref(), Some(NATIVE_TOKEN_PLACEHOLDER));
+    }
 }

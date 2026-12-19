@@ -1,3 +1,5 @@
+pub mod artemis;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -275,16 +277,20 @@ impl TxPattern {
                 return false;
             }
         }
-        if let Some(expected_from) = &self.from {
-            if !transaction.from.eq_ignore_ascii_case(expected_from) {
-                return false;
-            }
+        if let Some(expected_from) = &self.from
+            && !transaction.from.eq_ignore_ascii_case(expected_from)
+        {
+            return false;
         }
         if let Some(selector) = &self.selector {
             let matches_selector = transaction
                 .input
                 .as_deref()
-                .map(|input| input.to_ascii_lowercase().starts_with(&selector.to_ascii_lowercase()))
+                .map(|input| {
+                    input
+                        .to_ascii_lowercase()
+                        .starts_with(&selector.to_ascii_lowercase())
+                })
                 .unwrap_or(false);
             if !matches_selector {
                 return false;
@@ -442,13 +448,31 @@ pub fn encode_aggregate3(calls: &[Multicall3Call]) -> anyhow::Result<String> {
     Ok(format!("0x{head}"))
 }
 
-fn read_word(bytes: &[u8], offset: usize) -> anyhow::Result<u128> {
-    if offset + 32 > bytes.len() {
+fn read_word_usize(bytes: &[u8], offset: usize) -> anyhow::Result<usize> {
+    let end = offset
+        .checked_add(32)
+        .ok_or_else(|| anyhow::anyhow!("aggregate3 word offset overflow at byte {offset}"))?;
+    if end > bytes.len() {
         anyhow::bail!("aggregate3 response truncated at byte {offset}");
     }
-    Ok(bytes[offset..offset + 32].iter().fold(0u128, |acc, byte| {
-        (acc << 8) | u128::from(*byte)
-    }))
+    let word = &bytes[offset..end];
+    if word[..24].iter().any(|&b| b != 0) {
+        anyhow::bail!("aggregate3 word at byte {offset} exceeds u64 range");
+    }
+    let mut tail = [0u8; 8];
+    tail.copy_from_slice(&word[24..32]);
+    usize::try_from(u64::from_be_bytes(tail))
+        .map_err(|_| anyhow::anyhow!("aggregate3 word at byte {offset} exceeds usize range"))
+}
+
+fn read_word_bool(bytes: &[u8], offset: usize) -> anyhow::Result<bool> {
+    let end = offset
+        .checked_add(32)
+        .ok_or_else(|| anyhow::anyhow!("aggregate3 word offset overflow at byte {offset}"))?;
+    if end > bytes.len() {
+        anyhow::bail!("aggregate3 response truncated at byte {offset}");
+    }
+    Ok(bytes[offset..end].iter().any(|&b| b != 0))
 }
 
 pub fn decode_aggregate3(raw_hex: &str, expected: usize) -> anyhow::Result<Vec<Multicall3Result>> {
@@ -456,28 +480,47 @@ pub fn decode_aggregate3(raw_hex: &str, expected: usize) -> anyhow::Result<Vec<M
     if trimmed.is_empty() {
         anyhow::bail!("aggregate3 response was empty");
     }
-    let bytes = hex::decode(trimmed).map_err(|error| anyhow::anyhow!("aggregate3 response was not hex: {error}"))?;
+    let bytes = hex::decode(trimmed)
+        .map_err(|error| anyhow::anyhow!("aggregate3 response was not hex: {error}"))?;
 
-    let array_offset = read_word(&bytes, 0)? as usize;
-    let count = read_word(&bytes, array_offset)? as usize;
+    let array_offset = read_word_usize(&bytes, 0)?;
+    let count = read_word_usize(&bytes, array_offset)?;
     if count != expected {
         anyhow::bail!("aggregate3 returned {count} results, expected {expected}");
     }
 
-    let offsets_start = array_offset + 32;
+    let offsets_start = array_offset
+        .checked_add(32)
+        .ok_or_else(|| anyhow::anyhow!("aggregate3 array offset overflow"))?;
     let mut results = Vec::with_capacity(count);
     for index in 0..count {
-        let item_offset = read_word(&bytes, offsets_start + index * 32)? as usize;
-        let item_start = offsets_start + item_offset;
-        let success = read_word(&bytes, item_start)? != 0;
-        let data_offset = read_word(&bytes, item_start + 32)? as usize;
-        let data_start = item_start + data_offset;
-        let data_len = read_word(&bytes, data_start)? as usize;
-        let data_begin = data_start + 32;
-        if data_begin + data_len > bytes.len() {
+        let entry_pos = index
+            .checked_mul(32)
+            .and_then(|o| offsets_start.checked_add(o))
+            .ok_or_else(|| anyhow::anyhow!("aggregate3 item index overflow"))?;
+        let item_offset = read_word_usize(&bytes, entry_pos)?;
+        let item_start = offsets_start
+            .checked_add(item_offset)
+            .ok_or_else(|| anyhow::anyhow!("aggregate3 item offset overflow"))?;
+        let success = read_word_bool(&bytes, item_start)?;
+        let data_offset_pos = item_start
+            .checked_add(32)
+            .ok_or_else(|| anyhow::anyhow!("aggregate3 data offset position overflow"))?;
+        let data_offset = read_word_usize(&bytes, data_offset_pos)?;
+        let data_start = item_start
+            .checked_add(data_offset)
+            .ok_or_else(|| anyhow::anyhow!("aggregate3 data start overflow"))?;
+        let data_len = read_word_usize(&bytes, data_start)?;
+        let data_begin = data_start
+            .checked_add(32)
+            .ok_or_else(|| anyhow::anyhow!("aggregate3 data begin overflow"))?;
+        let data_end = data_begin
+            .checked_add(data_len)
+            .ok_or_else(|| anyhow::anyhow!("aggregate3 data length overflow"))?;
+        if data_end > bytes.len() {
             anyhow::bail!("aggregate3 result data truncated");
         }
-        let return_data = format!("0x{}", hex::encode(&bytes[data_begin..data_begin + data_len]));
+        let return_data = format!("0x{}", hex::encode(&bytes[data_begin..data_end]));
         results.push(Multicall3Result {
             success,
             return_data,
@@ -642,8 +685,9 @@ impl<S: BlockTxSource> DeploymentWatcher<S> {
         let mut seen = self.seen.lock().expect("deployment watcher poisoned");
         let mut deployments = Vec::new();
         for transaction in transactions {
-            let is_deployment =
-                transaction.to.is_none() && transaction.input.len() > 2 && transaction.input != "0x";
+            let is_deployment = transaction.to.is_none()
+                && transaction.input.len() > 2
+                && transaction.input != "0x";
             if is_deployment && seen.insert(transaction.hash.to_ascii_lowercase()) {
                 deployments.push(DeployedContract {
                     tx_hash: transaction.hash,
@@ -736,10 +780,7 @@ impl InflightRegistry {
     }
 
     pub fn mark_replaced(&self, tx_hash: &str, replaced_by: &str) -> Option<InflightEntry> {
-        self.transition(
-            tx_hash,
-            InflightStatus::Replaced(replaced_by.to_string()),
-        )
+        self.transition(tx_hash, InflightStatus::Replaced(replaced_by.to_string()))
     }
 
     pub fn list(&self) -> Vec<InflightEntry> {
@@ -840,7 +881,10 @@ mod tests {
             min_value_wei: Some(1_000),
         };
         let mut tx = sample_tx("0x01", Some("0x7b79995e5f793a07bc00c21412e50ecae098e7f9"));
-        tx.input = Some("0xa0712d680000000000000000000000000000000000000000000000000000000000000001".to_string());
+        tx.input = Some(
+            "0xa0712d680000000000000000000000000000000000000000000000000000000000000001"
+                .to_string(),
+        );
         tx.value = "0x3e8".to_string();
 
         assert!(pattern.matches(&tx));
@@ -1070,10 +1114,7 @@ mod tests {
         let target_id = Uuid::new_v4();
         registry.register(InflightEntry::new(target_id, "0xwallet", "0xAbC", 7));
 
-        assert_eq!(
-            registry.status_of("0xabc"),
-            Some(InflightStatus::Submitted)
-        );
+        assert_eq!(registry.status_of("0xabc"), Some(InflightStatus::Submitted));
         assert_eq!(registry.in_flight().len(), 1);
         assert_eq!(registry.by_target(target_id).len(), 1);
 
@@ -1083,6 +1124,21 @@ mod tests {
         assert_eq!(registry.list().len(), 1);
 
         assert!(registry.mark_confirmed("0xmissing").is_none());
+    }
+
+    #[test]
+    fn decode_aggregate3_rejects_overflowing_offsets_without_panic() {
+        // array_offset = u64::MAX (0xffff...ffff) -> must return Err, not panic
+        let max_word = "ff".repeat(32);
+        assert!(decode_aggregate3(&format!("0x{max_word}"), 1).is_err());
+
+        // array_offset = 0x20, count = 1, item_offset = u64::MAX
+        let mut payload = String::from("0x");
+        payload.push_str(&format!("{:064x}", 0x20));
+        payload.push_str(&format!("{:064x}", 1));
+        payload.push_str(&"00".repeat(24));
+        payload.push_str(&"ff".repeat(8));
+        assert!(decode_aggregate3(&payload, 1).is_err());
     }
 
     #[test]

@@ -1,8 +1,19 @@
-# Rust
+# Rust build artifacts
 /target/
 **/*.rs.bk
+*.pdb
 
-# Frontend
+# Built installers / portable binaries (published via GitHub Releases)
+/dist/
+/artifacts/
+
+# Local SQLite databases & encrypted wallets
+*.db
+*.db-shm
+*.db-wal
+vault.json
+
+# Legacy Frontend
 /frontend/node_modules/
 /frontend/.next/
 /frontend/out/
@@ -29,5 +40,5 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Claude local state
-.claude/settings.local.json
+# Local agent/IDE state
+.claude/

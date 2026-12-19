@@ -1,0 +1,24 @@
+[package]
+name = "cli"
+version = "0.1.0"
+edition.workspace = true
+
+[[bin]]
+name = "mastermint"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+engine = { path = "../engine" }
+mastermint_core = { package = "core", path = "../core" }
+schemars = { workspace = true }
+secrecy = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+storage = { path = "../storage" }
+telegram-bot = { path = "../telegram-bot" }
+telemetry = { path = "../telemetry" }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }

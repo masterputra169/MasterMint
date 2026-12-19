@@ -1,7 +1,9 @@
 use std::time::{Duration, Instant};
 
 pub mod abi;
+pub mod allowlist;
 pub mod platforms;
+pub mod security;
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -21,17 +23,33 @@ fn http_client() -> reqwest::Client {
         .expect("reqwest client builder")
 }
 
-const OPENSEA_USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
+const OPENSEA_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind")]
 pub enum UrlKind {
-    OpenSeaDrop { slug: String, chain: String },
-    OpenSeaCollection { slug: String },
-    EtherscanContract { address: String },
-    CustomSite { url: String },
-    DirectContract { address: String },
+    OpenSeaDrop {
+        slug: String,
+        chain: String,
+    },
+    OpenSeaCollection {
+        slug: String,
+    },
+    LaunchpadDrop {
+        platform: String,
+        chain: String,
+        contract: String,
+        token_id: Option<String>,
+    },
+    EtherscanContract {
+        address: String,
+    },
+    CustomSite {
+        url: String,
+    },
+    DirectContract {
+        address: String,
+    },
     Unknown,
 }
 
@@ -117,6 +135,23 @@ pub struct SaleState {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct MintStage {
+    pub name: String,
+    pub stage_kind: String,
+    pub status: String,
+    pub function_name: String,
+    pub selector: String,
+    pub contract: String,
+    pub price_wei: Option<String>,
+    pub start_time: Option<u64>,
+    pub end_time: Option<u64>,
+    pub max_per_wallet: Option<u32>,
+    pub requires_merkle: bool,
+    pub requires_signature: bool,
+    pub merkle_root: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct DetectionReport {
     pub url: String,
     pub url_kind: UrlKind,
@@ -125,6 +160,10 @@ pub struct DetectionReport {
     pub abi: Option<ResolvedAbi>,
     pub mint_function: Option<FunctionCandidate>,
     pub mint_target: Option<MintTargetCandidate>,
+    #[serde(default)]
+    pub stages: Vec<MintStage>,
+    #[serde(default)]
+    pub security: Option<security::ContractSecurityReport>,
     pub sale_state: Option<SaleState>,
     pub price_wei: Option<String>,
     pub max_per_tx: Option<u32>,
@@ -146,10 +185,7 @@ pub trait AbiResolver: Send + Sync + Clone {
 
 #[async_trait::async_trait]
 pub trait DetectionServiceTrait: Send + Sync {
-    async fn analyze(
-        &self,
-        request: DetectionRequest,
-    ) -> anyhow::Result<DetectionReport>;
+    async fn analyze(&self, request: DetectionRequest) -> anyhow::Result<DetectionReport>;
 }
 
 #[async_trait::async_trait]
@@ -159,10 +195,7 @@ where
     A: AbiResolver + 'static,
     C: rpc::ChainReadProvider + 'static,
 {
-    async fn analyze(
-        &self,
-        request: DetectionRequest,
-    ) -> anyhow::Result<DetectionReport> {
+    async fn analyze(&self, request: DetectionRequest) -> anyhow::Result<DetectionReport> {
         DetectionService::analyze(self, request).await
     }
 }
@@ -258,6 +291,8 @@ struct EtherscanAbiEntry {
 struct EtherscanAbiInput {
     #[serde(rename = "type")]
     input_type: String,
+    #[serde(default)]
+    components: Option<Vec<EtherscanAbiInput>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -316,14 +351,26 @@ pub fn classify_url(input: &str) -> UrlKind {
         };
     }
 
-    if let Some(path) = value.strip_prefix("https://opensea.io/") {
+    let stripped = value
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(value)
+        .trim_end_matches('/');
+
+    let opensea_path = stripped
+        .strip_prefix("https://opensea.io/")
+        .or_else(|| stripped.strip_prefix("https://www.opensea.io/"))
+        .or_else(|| stripped.strip_prefix("http://opensea.io/"))
+        .or_else(|| stripped.strip_prefix("http://www.opensea.io/"));
+
+    if let Some(path) = opensea_path {
         let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
-        if parts.len() >= 2 && parts[0] == "collection" {
+        if parts.len() >= 2 && (parts[0] == "collection" || parts[0] == "drops") {
             return UrlKind::OpenSeaCollection {
                 slug: parts[1].to_string(),
             };
         }
-        if parts.len() >= 3 && parts[0] == "assets" {
+        if parts.len() >= 3 && (parts[0] == "assets" || parts[0] == "item") {
             return UrlKind::OpenSeaDrop {
                 slug: parts[2].to_string(),
                 chain: parts[1].to_string(),
@@ -331,11 +378,114 @@ pub fn classify_url(input: &str) -> UrlKind {
         }
     }
 
-    if let Some(path) = value.strip_prefix("https://etherscan.io/address/") {
-        let address = path.trim_matches('/');
-        if is_contract_address(address) {
+    if let Ok(parsed) = url::Url::parse(stripped)
+        && let Some(host) = parsed.host_str()
+    {
+        let host_lc = host.to_ascii_lowercase();
+        let segs: Vec<&str> = parsed.path().trim_matches('/').split('/').collect();
+
+        // Zora URLs: https://zora.co/collect/<chain>:<0x...>[/<tokenId>]
+        if (host_lc == "zora.co" || host_lc == "www.zora.co")
+            && segs.len() >= 2
+            && segs[0] == "collect"
+            && let Some((chain_part, addr_part)) = segs[1].split_once(':')
+            && is_contract_address(addr_part)
+        {
+            return UrlKind::LaunchpadDrop {
+                platform: "zora".to_string(),
+                chain: chain_part.to_ascii_lowercase(),
+                contract: addr_part.to_ascii_lowercase(),
+                token_id: segs
+                    .get(2)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| (*s).to_string()),
+            };
+        }
+
+        // Highlight URLs: https://highlight.xyz/mint/<chain>:<0x...> or /mint/<0x...>
+        if (host_lc == "highlight.xyz" || host_lc == "www.highlight.xyz")
+            && segs.len() >= 2
+            && segs[0] == "mint"
+        {
+            if let Some((chain_part, addr_part)) = segs[1].split_once(':')
+                && is_contract_address(addr_part)
+            {
+                return UrlKind::LaunchpadDrop {
+                    platform: "highlight".to_string(),
+                    chain: chain_part.to_ascii_lowercase(),
+                    contract: addr_part.to_ascii_lowercase(),
+                    token_id: segs
+                        .get(2)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| (*s).to_string()),
+                };
+            }
+            if is_contract_address(segs[1]) {
+                return UrlKind::LaunchpadDrop {
+                    platform: "highlight".to_string(),
+                    chain: "ethereum".to_string(),
+                    contract: segs[1].to_ascii_lowercase(),
+                    token_id: segs
+                        .get(2)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| (*s).to_string()),
+                };
+            }
+        }
+
+        // Magic Eden EVM Mint Terminal: https://magiceden.io/mint-terminal/<chain>/<0x...>
+        if (host_lc == "magiceden.io" || host_lc == "www.magiceden.io")
+            && segs.len() >= 3
+            && (segs[0] == "mint-terminal" || segs[0] == "launchpad")
+            && is_contract_address(segs[2])
+        {
+            return UrlKind::LaunchpadDrop {
+                platform: "magiceden".to_string(),
+                chain: segs[1].to_ascii_lowercase(),
+                contract: segs[2].to_ascii_lowercase(),
+                token_id: None,
+            };
+        }
+
+        // Thirdweb explorer URLs: https://thirdweb.com/<chain>/<0x...>
+        if (host_lc == "thirdweb.com" || host_lc == "www.thirdweb.com")
+            && segs.len() >= 2
+            && is_contract_address(segs[1])
+        {
+            return UrlKind::LaunchpadDrop {
+                platform: "thirdweb".to_string(),
+                chain: segs[0].to_ascii_lowercase(),
+                contract: segs[1].to_ascii_lowercase(),
+                token_id: None,
+            };
+        }
+
+        let is_explorer = matches!(
+            host_lc.as_str(),
+            "etherscan.io"
+                | "www.etherscan.io"
+                | "sepolia.etherscan.io"
+                | "basescan.org"
+                | "www.basescan.org"
+                | "sepolia.basescan.org"
+                | "arbiscan.io"
+                | "www.arbiscan.io"
+                | "sepolia.arbiscan.io"
+                | "bscscan.com"
+                | "www.bscscan.com"
+                | "optimistic.etherscan.io"
+                | "polygonscan.com"
+                | "www.polygonscan.com"
+                | "abscan.org"
+                | "www.abscan.org"
+        ) || host_lc.ends_with(".blockscout.com");
+        if is_explorer
+            && segs.len() >= 2
+            && (segs[0] == "address" || segs[0] == "token")
+            && is_contract_address(segs[1])
+        {
             return UrlKind::EtherscanContract {
-                address: address.to_string(),
+                address: segs[1].to_string(),
             };
         }
     }
@@ -347,6 +497,150 @@ pub fn classify_url(input: &str) -> UrlKind {
     }
 
     UrlKind::Unknown
+}
+
+/// Infer the EVM chain ID from an OpenSea or block explorer URL when explicit.
+pub fn infer_chain_id_from_url(input: &str) -> Option<u64> {
+    let trimmed = input.trim();
+    match classify_url(trimmed) {
+        UrlKind::OpenSeaDrop { chain, .. } | UrlKind::LaunchpadDrop { chain, .. } => {
+            return match chain.to_ascii_lowercase().as_str() {
+                "ethereum" | "eth" | "mainnet" => Some(1),
+                "base" => Some(8453),
+                "arbitrum" | "arb" | "arbitrum_one" | "arbitrum-one" => Some(42161),
+                "bnb" | "bsc" | "binance" => Some(56),
+                "optimism" | "op" | "oeth" => Some(10),
+                "zora" => Some(7777777),
+                "matic" | "polygon" => Some(137),
+                "abstract" => Some(2741),
+                "sepolia" | "eth-sepolia" => Some(11155111),
+                "base_sepolia" | "base-sepolia" | "bsep" => Some(84532),
+                "arbitrum_sepolia" | "arbitrum-sepolia" | "arb-sepolia" => Some(421614),
+                "monad" | "monad_testnet" => Some(10143),
+                _ => None,
+            };
+        }
+        _ => {}
+    }
+
+    let parsed = url::Url::parse(trimmed).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    match host.as_str() {
+        "etherscan.io" | "www.etherscan.io" | "eth.blockscout.com" => Some(1),
+        "basescan.org" | "www.basescan.org" | "base.blockscout.com" => Some(8453),
+        "arbiscan.io" | "www.arbiscan.io" | "arbitrum.blockscout.com" => Some(42161),
+        "bscscan.com" | "www.bscscan.com" => Some(56),
+        "optimistic.etherscan.io" | "optimism.blockscout.com" => Some(10),
+        "polygonscan.com" | "www.polygonscan.com" | "polygon.blockscout.com" => Some(137),
+        "abscan.org" | "www.abscan.org" => Some(2741),
+        "sepolia.etherscan.io" | "eth-sepolia.blockscout.com" => Some(11155111),
+        "sepolia.basescan.org" | "base-sepolia.blockscout.com" => Some(84532),
+        "sepolia.arbiscan.io" => Some(421614),
+        _ => None,
+    }
+}
+
+/// Chain-specific Reservoir collections API v7 base URL.
+pub fn reservoir_base_url_for_chain(chain_id: u64) -> Option<&'static str> {
+    match chain_id {
+        1 => Some("https://api.reservoir.tools"),
+        8453 => Some("https://api-base.reservoir.tools"),
+        42161 => Some("https://api-arbitrum.reservoir.tools"),
+        10 => Some("https://api-optimism.reservoir.tools"),
+        137 => Some("https://api-polygon.reservoir.tools"),
+        2741 => Some("https://api-abstract.reservoir.tools"),
+        11155111 => Some("https://api-sepolia.reservoir.tools"),
+        84532 => Some("https://api-base-sepolia.reservoir.tools"),
+        _ => None,
+    }
+}
+
+/// Chain-specific Blockscout ABI API base URL.
+pub fn blockscout_base_url_for_chain(chain_id: u64) -> Option<&'static str> {
+    match chain_id {
+        1 => Some("https://eth.blockscout.com/api"),
+        8453 => Some("https://base.blockscout.com/api"),
+        42161 => Some("https://arbitrum.blockscout.com/api"),
+        10 => Some("https://optimism.blockscout.com/api"),
+        137 => Some("https://polygon.blockscout.com/api"),
+        11155111 => Some("https://eth-sepolia.blockscout.com/api"),
+        84532 => Some("https://base-sepolia.blockscout.com/api"),
+        _ => None,
+    }
+}
+
+const EIP1967_IMPL_SLOT: &str =
+    "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
+const EIP1967_BEACON_SLOT: &str =
+    "0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50";
+const BEACON_IMPLEMENTATION_SELECTOR: &str = "0x5c60da1b";
+
+/// Extract EIP-1167 minimal proxy clone target address from runtime bytecode.
+pub fn extract_eip1167_implementation(bytecode_hex: &str) -> Option<String> {
+    let body = bytecode_hex
+        .trim()
+        .strip_prefix("0x")
+        .unwrap_or(bytecode_hex)
+        .to_ascii_lowercase();
+    let prefix = "363d3d373d3d3d363d73";
+    let suffix = "5af43d82803e903d91602b57fd5bf3";
+    let idx = body.find(prefix)?;
+    let addr_start = idx + prefix.len();
+    let addr_end = addr_start + 40;
+    if body.len() < addr_end + suffix.len() {
+        return None;
+    }
+    if &body[addr_end..addr_end + suffix.len()] != suffix {
+        return None;
+    }
+    let addr = format!("0x{}", &body[addr_start..addr_end]);
+    is_contract_address(&addr).then_some(addr)
+}
+
+fn non_zero_address_from_storage_word(word_hex: &str) -> Option<String> {
+    let body = word_hex
+        .trim()
+        .strip_prefix("0x")
+        .unwrap_or(word_hex)
+        .to_ascii_lowercase();
+    if body.len() < 40 {
+        return None;
+    }
+    let tail = &body[body.len() - 40..];
+    if tail.chars().all(|c| c == '0') || !tail.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!("0x{tail}"))
+}
+
+/// Resolve proxy implementation address for EIP-1167 clones, EIP-1967 proxies, and EIP-1967 beacons.
+pub async fn resolve_proxy_implementation<C>(address: &str, chain: &C) -> Option<String>
+where
+    C: ChainReadProvider + ?Sized,
+{
+    if let Ok(code) = chain.code(address).await
+        && let Some(impl_addr) = extract_eip1167_implementation(&code)
+    {
+        return Some(impl_addr);
+    }
+
+    if let Ok(slot_val) = chain.storage_at(address, EIP1967_IMPL_SLOT).await
+        && let Some(impl_addr) = non_zero_address_from_storage_word(&slot_val)
+    {
+        return Some(impl_addr);
+    }
+
+    if let Ok(beacon_val) = chain.storage_at(address, EIP1967_BEACON_SLOT).await
+        && let Some(beacon_addr) = non_zero_address_from_storage_word(&beacon_val)
+        && let Ok(impl_word) = chain
+            .eth_call(&beacon_addr, BEACON_IMPLEMENTATION_SELECTOR)
+            .await
+        && let Some(impl_addr) = non_zero_address_from_storage_word(&impl_word)
+    {
+        return Some(impl_addr);
+    }
+
+    None
 }
 
 pub fn score_mint_function(function: &FunctionDescriptor) -> u32 {
@@ -509,6 +803,77 @@ impl OpenSeaHtmlContractResolver {
         self
     }
 
+    async fn resolve_contracts_via_drops_api(
+        &self,
+        slug: &str,
+    ) -> anyhow::Result<Vec<CandidateContract>> {
+        let mut request = self
+            .client
+            .get(self.api_base_url.join(&format!("/api/v2/drops/{slug}"))?)
+            .header(reqwest::header::USER_AGENT, OPENSEA_USER_AGENT);
+        if let Some(api_key) = &self.api_key {
+            request = request.header("x-api-key", api_key);
+        }
+        let response: serde_json::Value = request
+            .send()
+            .await
+            .context("failed to call OpenSea drops API")?
+            .error_for_status()
+            .context("OpenSea drops API returned HTTP error")?
+            .json()
+            .await
+            .context("failed to decode OpenSea drops response")?;
+
+        let mut addrs = Vec::new();
+        for candidate in [
+            response.get("contract_address").and_then(|v| v.as_str()),
+            response
+                .get("contract")
+                .and_then(|c| c.get("address"))
+                .and_then(|v| v.as_str()),
+            response
+                .get("drop")
+                .and_then(|d| d.get("contract_address"))
+                .and_then(|v| v.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if is_contract_address(candidate) {
+                let lc = candidate.to_ascii_lowercase();
+                if !addrs.contains(&lc) {
+                    addrs.push(lc);
+                }
+            }
+        }
+        if let Some(contracts) = response
+            .get("collection")
+            .and_then(|c| c.get("contracts"))
+            .and_then(|v| v.as_array())
+        {
+            for item in contracts {
+                if let Some(addr) = item.get("address").and_then(|v| v.as_str())
+                    && is_contract_address(addr)
+                {
+                    let lc = addr.to_ascii_lowercase();
+                    if !addrs.contains(&lc) {
+                        addrs.push(lc);
+                    }
+                }
+            }
+        }
+
+        Ok(addrs
+            .into_iter()
+            .map(|address| CandidateContract {
+                address,
+                score: 95,
+                verified: true,
+                source: "opensea-drops-api".to_string(),
+            })
+            .collect())
+    }
+
     async fn resolve_contracts_via_api(
         &self,
         slug: &str,
@@ -613,92 +978,221 @@ where
         let selected_contract = contracts_found
             .first()
             .map(|contract| contract.address.clone());
+        let proxy_impl = match selected_contract.as_deref() {
+            Some(address) => resolve_proxy_implementation(address, &self.chain).await,
+            None => None,
+        };
         let abi = match selected_contract.as_deref() {
-            Some(address) => match self
-                .abi_resolver
-                .resolve_abi(address, request.chain_id)
-                .await
-            {
-                Ok(value) => Some(value),
-                Err(error) => {
-                    tracing::warn!(error = %error, "abi resolver failed");
-                    warnings.push("ABI provider unavailable".to_string());
-                    None
+            Some(address) => {
+                let mut resolved = match self
+                    .abi_resolver
+                    .resolve_abi(address, request.chain_id)
+                    .await
+                {
+                    Ok(value) => Some(value),
+                    Err(error) => {
+                        tracing::warn!(error = %error, "abi resolver failed for contract");
+                        None
+                    }
+                };
+                if let Some(impl_addr) = &proxy_impl {
+                    let needs_impl_abi = resolved
+                        .as_ref()
+                        .map(|a| {
+                            rank_mint_functions(a).is_empty()
+                                && !platforms::seadrop::is_seadrop_collection(a)
+                        })
+                        .unwrap_or(true);
+                    if needs_impl_abi
+                        && let Ok(mut impl_abi) = self
+                            .abi_resolver
+                            .resolve_abi(impl_addr, request.chain_id)
+                            .await
+                    {
+                        impl_abi.is_proxy = true;
+                        impl_abi.implementation = Some(impl_addr.clone());
+                        resolved = Some(impl_abi);
+                    } else if let Some(existing) = resolved.as_mut() {
+                        existing.is_proxy = true;
+                        existing.implementation = Some(impl_addr.clone());
+                    }
                 }
-            },
+                if resolved.is_none() {
+                    warnings.push("ABI provider unavailable".to_string());
+                }
+                resolved
+            }
             None => None,
         };
         let mint_function = abi
             .as_ref()
             .and_then(|resolved| rank_mint_functions(resolved).into_iter().next());
         let mut mint_target: Option<MintTargetCandidate> = None;
+        let mut stages: Vec<MintStage> = Vec::new();
         let mut sale_state: Option<SaleState> = None;
         let mut price_wei: Option<String> = None;
         let mut max_per_tx: Option<u32> = None;
-        if let (Some(address), Some(resolved_abi)) = (selected_contract.as_deref(), abi.as_ref()) {
-            if platforms::seadrop::is_seadrop_collection(resolved_abi) {
-                match platforms::seadrop::detect_seadrop_target(address, resolved_abi, &self.chain)
-                    .await
-                {
-                    Ok(Some(detection)) => {
-                        price_wei = detection.target.value_wei.clone();
-                        max_per_tx = detection.target.max_per_wallet;
-                        sale_state = Some(SaleState {
-                            active: detection.sale.active,
-                            start_time: detection.sale.start_time,
-                            end_time: detection.sale.end_time,
+
+        // Direct on-chain SeaDrop probe — works even for unverified EIP-1167 clones or when ABI failed!
+        if let Some(address) = selected_contract.as_deref() {
+            let abi_is_seadrop = abi
+                .as_ref()
+                .is_some_and(platforms::seadrop::is_seadrop_collection);
+            match platforms::seadrop::detect_seadrop_direct(address, &self.chain).await {
+                Ok(Some(detection)) => {
+                    price_wei = detection.target.value_wei.clone();
+                    max_per_tx = detection.target.max_per_wallet;
+                    warnings.extend(detection.warnings);
+                    sale_state = Some(SaleState {
+                        active: detection.sale.active,
+                        start_time: detection.sale.start_time,
+                        end_time: detection.sale.end_time,
+                        max_per_wallet: detection.sale.max_per_wallet,
+                        max_per_tx: None,
+                    });
+                    let now_ts = chrono::Utc::now().timestamp() as u64;
+                    if let (Some(st), Some(et)) =
+                        (detection.sale.start_time, detection.sale.end_time)
+                        && et > 0
+                    {
+                        let status = if st <= now_ts && now_ts < et {
+                            "LIVE"
+                        } else if now_ts < st {
+                            "UPCOMING"
+                        } else {
+                            "ENDED"
+                        };
+                        stages.push(MintStage {
+                            name: "SeaDrop Public Stage".to_string(),
+                            stage_kind: "public".to_string(),
+                            status: status.to_string(),
+                            function_name: "mintPublic".to_string(),
+                            selector: platforms::seadrop::mint_public_selector(),
+                            contract: detection.target.contract.clone(),
+                            price_wei: detection.target.value_wei.clone(),
+                            start_time: Some(st),
+                            end_time: Some(et),
                             max_per_wallet: detection.sale.max_per_wallet,
-                            max_per_tx: None,
-                        });
-                        mint_target = Some(MintTargetCandidate {
-                            platform: detection.target.platform,
-                            contract: detection.target.contract,
-                            function_name: detection.target.function_name,
-                            selector: detection.target.selector,
-                            payable: detection.target.payable,
-                            value_wei: detection.target.value_wei,
-                            arguments: vec![
-                                MintArgument {
-                                    name: "nftContract".to_string(),
-                                    kind: "address".to_string(),
-                                    source: "constant".to_string(),
-                                    value: Some(address.to_string()),
-                                },
-                                MintArgument {
-                                    name: "feeRecipient".to_string(),
-                                    kind: "address".to_string(),
-                                    source: "runtime".to_string(),
-                                    value: None,
-                                },
-                                MintArgument {
-                                    name: "minterIfNotPayer".to_string(),
-                                    kind: "address".to_string(),
-                                    source: "runtime".to_string(),
-                                    value: None,
-                                },
-                                MintArgument {
-                                    name: "quantity".to_string(),
-                                    kind: "uint256".to_string(),
-                                    source: "user".to_string(),
-                                    value: None,
-                                },
-                            ],
-                            confidence: 80,
+                            requires_merkle: false,
+                            requires_signature: false,
+                            merkle_root: None,
                         });
                     }
-                    Ok(None) => {
+                    if let Some(root) = &detection.target.allowlist_merkle_root {
+                        stages.push(MintStage {
+                            name: "SeaDrop Allowlist (GTD / Merkle)".to_string(),
+                            stage_kind: "allowlist".to_string(),
+                            status: "CONFIGURED".to_string(),
+                            function_name: "mintAllowList".to_string(),
+                            selector: platforms::seadrop::mint_allowlist_selector(),
+                            contract: detection.target.contract.clone(),
+                            price_wei: None,
+                            start_time: None,
+                            end_time: None,
+                            max_per_wallet: None,
+                            requires_merkle: true,
+                            requires_signature: false,
+                            merkle_root: Some(root.clone()),
+                        });
+                    }
+                    if !detection.target.signed_mint_signers.is_empty() {
+                        stages.push(MintStage {
+                            name: "SeaDrop Server-Signed Stage".to_string(),
+                            stage_kind: "signed".to_string(),
+                            status: "CONFIGURED".to_string(),
+                            function_name: "mintSigned".to_string(),
+                            selector: platforms::seadrop::mint_signed_selector(),
+                            contract: detection.target.contract.clone(),
+                            price_wei: None,
+                            start_time: None,
+                            end_time: None,
+                            max_per_wallet: None,
+                            requires_merkle: false,
+                            requires_signature: true,
+                            merkle_root: None,
+                        });
+                    }
+                    let fee_rec_value = detection.target.fee_recipient.clone();
+                    let arguments = if detection.target.function_name == "mintPublic" {
+                        vec![
+                            MintArgument {
+                                name: "nftContract".to_string(),
+                                kind: "address".to_string(),
+                                source: "constant".to_string(),
+                                value: Some(address.to_string()),
+                            },
+                            MintArgument {
+                                name: "feeRecipient".to_string(),
+                                kind: "address".to_string(),
+                                source: if fee_rec_value.is_some() {
+                                    "onchain".to_string()
+                                } else {
+                                    "runtime".to_string()
+                                },
+                                value: fee_rec_value,
+                            },
+                            MintArgument {
+                                name: "minterIfNotPayer".to_string(),
+                                kind: "address".to_string(),
+                                source: "runtime".to_string(),
+                                value: None,
+                            },
+                            MintArgument {
+                                name: "quantity".to_string(),
+                                kind: "uint256".to_string(),
+                                source: "user".to_string(),
+                                value: Some("1".to_string()),
+                            },
+                        ]
+                    } else {
+                        vec![
+                            MintArgument {
+                                name: "nftContract".to_string(),
+                                kind: "address".to_string(),
+                                source: "constant".to_string(),
+                                value: Some(address.to_string()),
+                            },
+                            MintArgument {
+                                name: "feeRecipient".to_string(),
+                                kind: "address".to_string(),
+                                source: "onchain".to_string(),
+                                value: fee_rec_value,
+                            },
+                        ]
+                    };
+                    mint_target = Some(MintTargetCandidate {
+                        platform: detection.target.platform,
+                        contract: detection.target.contract,
+                        function_name: detection.target.function_name,
+                        selector: detection.target.selector,
+                        payable: detection.target.payable,
+                        value_wei: detection.target.value_wei,
+                        arguments,
+                        confidence: if detection.sale.active == Some(true) {
+                            95
+                        } else {
+                            80
+                        },
+                    });
+                }
+                Ok(None) => {
+                    if abi_is_seadrop {
                         warnings.push(
                             "OpenSea SeaDrop collection: SeaDrop public drop unavailable on chain"
                                 .to_string(),
                         );
                     }
-                    Err(error) => {
+                }
+                Err(error) => {
+                    if abi_is_seadrop {
                         tracing::warn!(error = %error, "seadrop adapter failed");
                         warnings.push("SeaDrop adapter failed".to_string());
                     }
                 }
             }
+        }
 
+        if let (Some(address), Some(resolved_abi)) = (selected_contract.as_deref(), abi.as_ref()) {
             if mint_target.is_none() && platforms::thirdweb::is_thirdweb_drop(resolved_abi) {
                 match platforms::thirdweb::detect_thirdweb_target(
                     address,
@@ -795,6 +1289,85 @@ where
                             max_per_tx: None,
                         });
                         warnings.extend(detection.warnings);
+                        let zora_arguments = if detection.target.platform == "Zora-1155" {
+                            if detection.target.function_name == "mintWithRewards" {
+                                vec![
+                                    MintArgument {
+                                        name: "minter".to_string(),
+                                        kind: "address".to_string(),
+                                        source: "config".to_string(),
+                                        value: None,
+                                    },
+                                    MintArgument {
+                                        name: "tokenId".to_string(),
+                                        kind: "uint256".to_string(),
+                                        source: "config".to_string(),
+                                        value: None,
+                                    },
+                                    MintArgument {
+                                        name: "quantity".to_string(),
+                                        kind: "uint256".to_string(),
+                                        source: "user".to_string(),
+                                        value: None,
+                                    },
+                                    MintArgument {
+                                        name: "minterArguments".to_string(),
+                                        kind: "bytes".to_string(),
+                                        source: "wallet".to_string(),
+                                        value: None,
+                                    },
+                                    MintArgument {
+                                        name: "mintReferral".to_string(),
+                                        kind: "address".to_string(),
+                                        source: "constant".to_string(),
+                                        value: Some(
+                                            "0x0000000000000000000000000000000000000000"
+                                                .to_string(),
+                                        ),
+                                    },
+                                ]
+                            } else {
+                                vec![
+                                    MintArgument {
+                                        name: "minter".to_string(),
+                                        kind: "address".to_string(),
+                                        source: "config".to_string(),
+                                        value: None,
+                                    },
+                                    MintArgument {
+                                        name: "tokenId".to_string(),
+                                        kind: "uint256".to_string(),
+                                        source: "config".to_string(),
+                                        value: None,
+                                    },
+                                    MintArgument {
+                                        name: "quantity".to_string(),
+                                        kind: "uint256".to_string(),
+                                        source: "user".to_string(),
+                                        value: None,
+                                    },
+                                    MintArgument {
+                                        name: "rewardsRecipients".to_string(),
+                                        kind: "address[]".to_string(),
+                                        source: "constant".to_string(),
+                                        value: Some("[]".to_string()),
+                                    },
+                                    MintArgument {
+                                        name: "minterArguments".to_string(),
+                                        kind: "bytes".to_string(),
+                                        source: "wallet".to_string(),
+                                        value: None,
+                                    },
+                                ]
+                            }
+                        } else {
+                            vec![MintArgument {
+                                name: "quantity".to_string(),
+                                kind: "uint256".to_string(),
+                                source: "user".to_string(),
+                                value: None,
+                            }]
+                        };
                         mint_target = Some(MintTargetCandidate {
                             platform: detection.target.platform,
                             contract: detection.target.contract,
@@ -802,12 +1375,7 @@ where
                             selector: detection.target.selector,
                             payable: detection.target.payable,
                             value_wei: detection.target.value_wei,
-                            arguments: vec![MintArgument {
-                                name: "quantity".to_string(),
-                                kind: "uint256".to_string(),
-                                source: "user".to_string(),
-                                value: None,
-                            }],
+                            arguments: zora_arguments,
                             confidence: if detection.target.active == Some(false) {
                                 55
                             } else {
@@ -852,11 +1420,211 @@ where
                 }
             }
 
-            if mint_target.is_none() {
-                if let Some(detection) =
-                    platforms::manifold::detect_manifold_lazy_claim(resolved_abi)
+            if mint_target.is_none()
+                && platforms::highlight::is_highlight_contract(address, resolved_abi)
+            {
+                let vector_hint = match &url_kind {
+                    UrlKind::LaunchpadDrop {
+                        token_id: Some(tid),
+                        ..
+                    } => tid.parse::<u64>().ok(),
+                    _ => None,
+                };
+                match platforms::highlight::detect_highlight_target(
+                    address,
+                    resolved_abi,
+                    &self.chain,
+                    vector_hint,
+                )
+                .await
                 {
-                    warnings.extend(detection.warnings);
+                    Ok(Some(det)) => {
+                        price_wei = det.target.value_wei.clone();
+                        max_per_tx = det.target.max_per_wallet;
+                        sale_state = Some(SaleState {
+                            active: det.target.active,
+                            start_time: det.target.start_time,
+                            end_time: det.target.end_time,
+                            max_per_wallet: det.target.max_per_wallet,
+                            max_per_tx: det.target.max_per_wallet,
+                        });
+                        warnings.extend(det.warnings);
+                        let highlight_args = build_target_arguments_from_abi(
+                            resolved_abi,
+                            &det.target.function_name,
+                            &det.target.selector,
+                            det.target.vector_id,
+                            true,
+                        );
+                        mint_target = Some(MintTargetCandidate {
+                            platform: det.target.platform,
+                            contract: det.target.contract,
+                            function_name: det.target.function_name,
+                            selector: det.target.selector,
+                            payable: det.target.payable,
+                            value_wei: det.target.value_wei,
+                            arguments: highlight_args,
+                            confidence: 90,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(error = %error, "highlight adapter failed");
+                    }
+                }
+            }
+
+            if mint_target.is_none()
+                && platforms::magiceden::is_magiceden_or_scatter(resolved_abi).is_some()
+            {
+                match platforms::magiceden::detect_magiceden_or_scatter_target(
+                    address,
+                    resolved_abi,
+                    &self.chain,
+                )
+                .await
+                {
+                    Ok(Some(det)) => {
+                        if max_per_tx.is_none() {
+                            max_per_tx = det.target.max_per_wallet;
+                        }
+                        warnings.extend(det.warnings);
+                        let launchpad_args = build_target_arguments_from_abi(
+                            resolved_abi,
+                            &det.target.function_name,
+                            &det.target.selector,
+                            None,
+                            false,
+                        );
+                        mint_target = Some(MintTargetCandidate {
+                            platform: det.target.platform,
+                            contract: det.target.contract,
+                            function_name: det.target.function_name,
+                            selector: det.target.selector,
+                            payable: det.target.payable,
+                            value_wei: det.target.value_wei,
+                            arguments: launchpad_args,
+                            confidence: 88,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(error = %error, "magiceden/scatter adapter failed");
+                    }
+                }
+            }
+
+            if mint_target.is_none() && platforms::manifold::is_manifold_creator(resolved_abi) {
+                match platforms::manifold::resolve_manifold_claim(&self.chain, address, None).await
+                {
+                    Ok(det) => {
+                        warnings.extend(det.warnings);
+                        if let Some(claim) = det.resolved_claim {
+                            let now = chrono::Utc::now().timestamp().max(0) as u64;
+                            let active = (claim.start_date == 0 || now >= claim.start_date)
+                                && (claim.end_date == 0 || now <= claim.end_date);
+                            price_wei = Some(claim.cost_wei.clone());
+                            sale_state = Some(SaleState {
+                                active: Some(active),
+                                start_time: (claim.start_date > 0).then_some(claim.start_date),
+                                end_time: (claim.end_date > 0).then_some(claim.end_date),
+                                max_per_wallet: None,
+                                max_per_tx: None,
+                            });
+                            let selector = function_selector(
+                                "mint",
+                                &[
+                                    "address".to_string(),
+                                    "uint256".to_string(),
+                                    "uint32".to_string(),
+                                    "bytes32[]".to_string(),
+                                    "address".to_string(),
+                                ],
+                            );
+                            stages.push(MintStage {
+                                name: format!(
+                                    "Manifold Claim #{} ({})",
+                                    claim.instance_id,
+                                    if claim.requires_merkle_proof {
+                                        "Allowlist"
+                                    } else {
+                                        "Public"
+                                    }
+                                ),
+                                stage_kind: if claim.requires_merkle_proof {
+                                    "allowlist".to_string()
+                                } else {
+                                    "public".to_string()
+                                },
+                                status: if active {
+                                    "LIVE".to_string()
+                                } else {
+                                    "UPCOMING".to_string()
+                                },
+                                function_name: "mint".to_string(),
+                                selector: selector.clone(),
+                                contract: claim.extension_address.clone(),
+                                price_wei: Some(claim.cost_wei.clone()),
+                                start_time: (claim.start_date > 0).then_some(claim.start_date),
+                                end_time: (claim.end_date > 0).then_some(claim.end_date),
+                                max_per_wallet: None,
+                                requires_merkle: claim.requires_merkle_proof,
+                                requires_signature: false,
+                                merkle_root: claim
+                                    .requires_merkle_proof
+                                    .then_some(claim.merkle_root.clone()),
+                            });
+                            mint_target = Some(MintTargetCandidate {
+                                platform: "manifold".to_string(),
+                                contract: claim.extension_address,
+                                function_name: "mint".to_string(),
+                                selector,
+                                payable: true,
+                                value_wei: Some(claim.cost_wei),
+                                arguments: vec![
+                                    MintArgument {
+                                        name: "creatorContractAddress".to_string(),
+                                        kind: "address".to_string(),
+                                        source: "fixed".to_string(),
+                                        value: Some(claim.creator_contract),
+                                    },
+                                    MintArgument {
+                                        name: "instanceId".to_string(),
+                                        kind: "uint256".to_string(),
+                                        source: "fixed".to_string(),
+                                        value: Some(claim.instance_id.to_string()),
+                                    },
+                                    MintArgument {
+                                        name: "mintIndex".to_string(),
+                                        kind: "uint32".to_string(),
+                                        source: "allowlist".to_string(),
+                                        value: Some("0".to_string()),
+                                    },
+                                    MintArgument {
+                                        name: "merkleProof".to_string(),
+                                        kind: "bytes32[]".to_string(),
+                                        source: "allowlist".to_string(),
+                                        value: None,
+                                    },
+                                    MintArgument {
+                                        name: "mintFor".to_string(),
+                                        kind: "address".to_string(),
+                                        source: "wallet".to_string(),
+                                        value: None,
+                                    },
+                                ],
+                                confidence: 92,
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, "manifold claim resolver failed");
+                        if let Some(fallback) =
+                            platforms::manifold::detect_manifold_lazy_claim(resolved_abi)
+                        {
+                            warnings.extend(fallback.warnings);
+                        }
+                    }
                 }
             }
         }
@@ -879,6 +1647,76 @@ where
             }
         }
 
+        if stages.is_empty() {
+            if let Some(target) = &mint_target {
+                let status = match sale_state.as_ref().and_then(|s| s.active) {
+                    Some(true) => "LIVE",
+                    Some(false) => "INACTIVE",
+                    None => "DETECTED",
+                };
+                stages.push(MintStage {
+                    name: format!("{} ({})", target.platform, target.function_name),
+                    stage_kind: "public".to_string(),
+                    status: status.to_string(),
+                    function_name: target.function_name.clone(),
+                    selector: target.selector.clone(),
+                    contract: target.contract.clone(),
+                    price_wei: target.value_wei.clone().or_else(|| price_wei.clone()),
+                    start_time: sale_state.as_ref().and_then(|s| s.start_time),
+                    end_time: sale_state.as_ref().and_then(|s| s.end_time),
+                    max_per_wallet: sale_state
+                        .as_ref()
+                        .and_then(|s| s.max_per_wallet)
+                        .or(max_per_tx),
+                    requires_merkle: target.arguments.iter().any(|a| a.kind == "bytes32[]"),
+                    requires_signature: target.arguments.iter().any(|a| a.kind == "bytes"),
+                    merkle_root: None,
+                });
+            } else if let (Some(addr), Some(func)) =
+                (selected_contract.as_deref(), mint_function.as_ref())
+            {
+                let status = match sale_state.as_ref().and_then(|s| s.active) {
+                    Some(true) => "LIVE",
+                    Some(false) => "INACTIVE",
+                    None => "DETECTED",
+                };
+                stages.push(MintStage {
+                    name: format!("Contract Mint ({})", func.name),
+                    stage_kind: "public".to_string(),
+                    status: status.to_string(),
+                    function_name: func.name.clone(),
+                    selector: func.selector.clone(),
+                    contract: addr.to_string(),
+                    price_wei: price_wei.clone(),
+                    start_time: sale_state.as_ref().and_then(|s| s.start_time),
+                    end_time: sale_state.as_ref().and_then(|s| s.end_time),
+                    max_per_wallet: sale_state
+                        .as_ref()
+                        .and_then(|s| s.max_per_wallet)
+                        .or(max_per_tx),
+                    requires_merkle: false,
+                    requires_signature: false,
+                    merkle_root: None,
+                });
+            }
+        }
+
+        let security = match selected_contract.as_deref() {
+            Some(address) => {
+                let sec = security::audit_contract(address, abi.as_ref(), &self.chain).await;
+                if sec.risk_score >= 41 {
+                    warnings.push(format!(
+                        "SECURITY {}: Risk score {}/100 ({} finding(s))",
+                        sec.verdict,
+                        sec.risk_score,
+                        sec.findings.len()
+                    ));
+                }
+                Some(sec)
+            }
+            None => None,
+        };
+
         let mut report = DetectionReport {
             url: request.url,
             url_kind,
@@ -887,6 +1725,8 @@ where
             abi,
             mint_function,
             mint_target,
+            stages,
+            security,
             sale_state,
             price_wei,
             max_per_tx,
@@ -904,6 +1744,7 @@ where
 impl ContractResolver for MockContractResolver {
     async fn resolve_contracts(&self, kind: &UrlKind) -> anyhow::Result<Vec<CandidateContract>> {
         let score = match kind {
+            UrlKind::LaunchpadDrop { .. } => 98,
             UrlKind::OpenSeaDrop { .. } => 95,
             UrlKind::OpenSeaCollection { .. } => 90,
             UrlKind::EtherscanContract { .. } | UrlKind::DirectContract { .. } => 100,
@@ -923,6 +1764,14 @@ impl ContractResolver for MockContractResolver {
 impl ContractResolver for DirectContractResolver {
     async fn resolve_contracts(&self, kind: &UrlKind) -> anyhow::Result<Vec<CandidateContract>> {
         match kind {
+            UrlKind::LaunchpadDrop {
+                platform, contract, ..
+            } => Ok(vec![CandidateContract {
+                address: contract.clone(),
+                score: 98,
+                verified: true,
+                source: format!("{platform}-url"),
+            }]),
             UrlKind::DirectContract { address } => Ok(vec![CandidateContract {
                 address: address.clone(),
                 score: 100,
@@ -935,6 +1784,14 @@ impl ContractResolver for DirectContractResolver {
                 verified: true,
                 source: "etherscan".to_string(),
             }]),
+            UrlKind::OpenSeaDrop { slug, .. } if is_contract_address(slug) => {
+                Ok(vec![CandidateContract {
+                    address: slug.to_ascii_lowercase(),
+                    score: 100,
+                    verified: true,
+                    source: "opensea-url-contract".to_string(),
+                }])
+            }
             _ => Ok(Vec::new()),
         }
     }
@@ -991,41 +1848,67 @@ impl ContractResolver for OpenSeaHtmlContractResolver {
     async fn resolve_contracts(&self, kind: &UrlKind) -> anyhow::Result<Vec<CandidateContract>> {
         let slug = match kind {
             UrlKind::OpenSeaCollection { slug } => slug,
+            UrlKind::OpenSeaDrop { slug, .. } => {
+                if is_contract_address(slug) {
+                    return Ok(vec![CandidateContract {
+                        address: slug.to_ascii_lowercase(),
+                        score: 100,
+                        verified: true,
+                        source: "opensea-url-contract".to_string(),
+                    }]);
+                }
+                slug
+            }
             _ => return Ok(Vec::new()),
         };
 
-        if let Ok(contracts) = self.resolve_contracts_via_api(slug).await {
-            if !contracts.is_empty() {
-                return Ok(contracts);
+        if let Ok(contracts) = self.resolve_contracts_via_drops_api(slug).await
+            && !contracts.is_empty()
+        {
+            return Ok(contracts);
+        }
+
+        if let Ok(contracts) = self.resolve_contracts_via_api(slug).await
+            && !contracts.is_empty()
+        {
+            return Ok(contracts);
+        }
+
+        let mut last_err = None;
+        for page_path in [
+            format!("/collection/{slug}/drop"),
+            format!("/collection/{slug}/overview"),
+        ] {
+            let mut request = self
+                .client
+                .get(self.base_url.join(&page_path)?)
+                .header(reqwest::header::USER_AGENT, OPENSEA_USER_AGENT);
+            if let Some(api_key) = &self.api_key {
+                request = request.header("x-api-key", api_key);
+            }
+            match request.send().await.and_then(|r| r.error_for_status()) {
+                Ok(resp) => {
+                    if let Ok(html) = resp.text().await
+                        && let Some(address) = extract_opensea_collection_contract(&html)
+                    {
+                        return Ok(vec![CandidateContract {
+                            address,
+                            score: 80,
+                            verified: false,
+                            source: "opensea-html".to_string(),
+                        }]);
+                    }
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
             }
         }
 
-        let mut request = self
-            .client
-            .get(self.base_url.join(&format!("/collection/{slug}/overview"))?)
-            .header(reqwest::header::USER_AGENT, OPENSEA_USER_AGENT);
-        if let Some(api_key) = &self.api_key {
-            request = request.header("x-api-key", api_key);
+        if let Some(err) = last_err {
+            return Err(err).context("OpenSea collection page lookup failed");
         }
-        let response = request
-            .send()
-            .await
-            .context("failed to call OpenSea collection page")?
-            .error_for_status()
-            .context("OpenSea collection page returned HTTP error")?
-            .text()
-            .await
-            .context("failed to read OpenSea collection page")?;
-
-        Ok(extract_opensea_collection_contract(&response)
-            .into_iter()
-            .map(|address| CandidateContract {
-                address,
-                score: 80,
-                verified: false,
-                source: "opensea-html".to_string(),
-            })
-            .collect())
+        Ok(Vec::new())
     }
 }
 
@@ -1208,15 +2091,24 @@ impl AbiResolver for BlockscoutAbiResolver {
 const MINT_SIGNATURE_CANDIDATES: &[(&str, &[&str])] = &[
     ("mint", &[]),
     ("mint", &["uint256"]),
+    ("mint", &["address", "uint256"]),
     ("mint", &["uint256", "uint256"]),
+    ("mint", &["address", "uint256", "uint256", "bytes"]),
     ("publicMint", &[]),
     ("publicMint", &["uint256"]),
     ("publicMint", &["uint256", "bytes32[]"]),
     ("mintPublic", &["uint256"]),
+    ("mintPublic", &["address", "address", "address", "uint256"]),
+    ("mintSeaDrop", &["address", "uint256"]),
     ("mintTo", &["address", "uint256"]),
     ("safeMint", &["address"]),
     ("safeMint", &["address", "uint256"]),
     ("mintFor", &["address"]),
+    ("mintBatch", &["address", "uint256[]", "uint256[]", "bytes"]),
+    (
+        "mintWithRewards",
+        &["address", "uint256", "uint256", "bytes", "address"],
+    ),
     ("purchase", &["uint256"]),
     ("buy", &["uint256"]),
     ("claim", &["uint256"]),
@@ -1305,6 +2197,100 @@ pub fn parse_etherscan_abi(abi_json: &str) -> anyhow::Result<Vec<FunctionDescrip
     Ok(abi_entries_to_functions(entries))
 }
 
+fn build_target_arguments_from_abi(
+    abi: &ResolvedAbi,
+    function_name: &str,
+    selector: &str,
+    vector_id: Option<u64>,
+    is_highlight: bool,
+) -> Vec<MintArgument> {
+    let matched_fn = abi
+        .functions
+        .iter()
+        .find(|f| f.selector.eq_ignore_ascii_case(selector))
+        .or_else(|| {
+            abi.functions
+                .iter()
+                .find(|f| f.name.eq_ignore_ascii_case(function_name))
+        });
+
+    let inputs: Vec<String> = match matched_fn {
+        Some(f) => f.inputs.clone(),
+        None if is_highlight && function_name.eq_ignore_ascii_case("vectorMint721") => vec![
+            "uint256".to_string(),
+            "uint48".to_string(),
+            "address".to_string(),
+        ],
+        None => return Vec::new(),
+    };
+
+    inputs
+        .into_iter()
+        .enumerate()
+        .map(|(idx, kind)| {
+            if is_highlight && idx == 0 && kind.starts_with("uint") {
+                return MintArgument {
+                    name: "vectorId".to_string(),
+                    kind,
+                    source: "config".to_string(),
+                    value: vector_id.map(|id| id.to_string()),
+                };
+            }
+            if kind == "address" {
+                MintArgument {
+                    name: "recipient".to_string(),
+                    kind,
+                    source: "wallet".to_string(),
+                    value: None,
+                }
+            } else if kind == "bytes32[]" {
+                MintArgument {
+                    name: "merkleProof".to_string(),
+                    kind,
+                    source: "allowlist".to_string(),
+                    value: None,
+                }
+            } else if kind == "bytes" {
+                MintArgument {
+                    name: "signature".to_string(),
+                    kind,
+                    source: "signature".to_string(),
+                    value: None,
+                }
+            } else if kind.starts_with("uint") {
+                let name = if (is_highlight && idx == 1) || (!is_highlight && idx == 0) {
+                    "quantity".to_string()
+                } else {
+                    format!("arg{idx}")
+                };
+                MintArgument {
+                    name,
+                    kind,
+                    source: "user".to_string(),
+                    value: None,
+                }
+            } else {
+                MintArgument {
+                    name: format!("arg{idx}"),
+                    kind,
+                    source: "user".to_string(),
+                    value: None,
+                }
+            }
+        })
+        .collect()
+}
+
+fn canonical_abi_type(input: &EtherscanAbiInput) -> String {
+    if let Some(suffix) = input.input_type.strip_prefix("tuple")
+        && let Some(components) = &input.components
+    {
+        let inner: Vec<String> = components.iter().map(canonical_abi_type).collect();
+        return format!("({}){suffix}", inner.join(","));
+    }
+    input.input_type.clone()
+}
+
 fn abi_entries_to_functions(entries: Vec<EtherscanAbiEntry>) -> Vec<FunctionDescriptor> {
     entries
         .into_iter()
@@ -1315,7 +2301,7 @@ fn abi_entries_to_functions(entries: Vec<EtherscanAbiEntry>) -> Vec<FunctionDesc
                 .inputs
                 .unwrap_or_default()
                 .into_iter()
-                .map(|input| input.input_type)
+                .map(|input| canonical_abi_type(&input))
                 .collect();
             let payable = entry.state_mutability.as_deref() == Some("payable");
             Some(FunctionDescriptor {
@@ -1341,6 +2327,20 @@ fn is_contract_address(value: &str) -> bool {
         && value[2..].chars().all(|c| c.is_ascii_hexdigit())
 }
 
+const OPENSEA_SHARED_ADDRESSES: &[&str] = &[
+    "0x00005ea00ac477b1030ce78506496e8c2de24bf5", // SeaDrop v1
+    "0x0000a26b00c1f0df003000390027140000faa719", // OpenSea Fee Recipient
+    "0x0000000000000068f116a894984e2db1123eb395", // Seaport 1.6
+    "0x00000000000000adc04c56bf30ac9d3c0aaf14dc", // Seaport 1.5
+];
+
+fn is_non_sentinel_collection(addr: &str) -> bool {
+    let lc = addr.to_ascii_lowercase();
+    is_contract_address(&lc)
+        && !SENTINEL_ADDRESSES.contains(&lc.as_str())
+        && !OPENSEA_SHARED_ADDRESSES.contains(&lc.as_str())
+}
+
 pub fn extract_opensea_collection_contract(html: &str) -> Option<String> {
     let needle = "\"__typename\":\"Chain\"";
     let mut search_from = 0usize;
@@ -1352,12 +2352,51 @@ pub fn extract_opensea_collection_contract(html: &str) -> Option<String> {
             let start = abs + addr_idx + "\"address\":\"".len();
             let end = (start + 42).min(html.len());
             let candidate = &html[start..end];
-            if is_contract_address(candidate) {
+            if is_non_sentinel_collection(candidate) {
                 return Some(candidate.to_ascii_lowercase());
             }
         }
         search_from = abs + needle.len();
     }
+
+    for pattern in [
+        "\"contractAddress\":\"0x",
+        "\"contract_address\":\"0x",
+        "\"nftContract\":\"0x",
+        "\"primaryContract\":\"0x",
+        "\\\"contractAddress\\\":\\\"0x",
+        "\\\"nftContract\\\":\\\"0x",
+    ] {
+        let mut pos = 0usize;
+        while let Some(found) = html[pos..].find(pattern) {
+            let start = pos + found + pattern.len() - 2; // include "0x"
+            let end = (start + 42).min(html.len());
+            let candidate = &html[start..end];
+            if is_non_sentinel_collection(candidate) {
+                return Some(candidate.to_ascii_lowercase());
+            }
+            pos = start + 2;
+        }
+    }
+
+    for path_prefix in ["/assets/", "/item/"] {
+        let mut pos = 0usize;
+        while let Some(found) = html[pos..].find(path_prefix) {
+            let after = pos + found + path_prefix.len();
+            let window_end = (after + 80).min(html.len());
+            let window = &html[after..window_end];
+            if let Some(ox_idx) = window.find("/0x") {
+                let start = after + ox_idx + 1;
+                let end = (start + 42).min(html.len());
+                let candidate = &html[start..end];
+                if is_non_sentinel_collection(candidate) {
+                    return Some(candidate.to_ascii_lowercase());
+                }
+            }
+            pos = after;
+        }
+    }
+
     None
 }
 
@@ -1374,7 +2413,8 @@ const SENTINEL_ADDRESSES: &[&str] = &[
 pub fn extract_custom_site_candidates(html: &str) -> Vec<CandidateContract> {
     let lower = html.to_ascii_lowercase();
     let bytes = lower.as_bytes();
-    let mut occurrences: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut occurrences: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     let mut index = 0usize;
     while index + 42 <= bytes.len() {
         if bytes[index] == b'0'
@@ -1698,9 +2738,11 @@ mod tests {
     fn parse_etherscan_abi_rejects_invalid_json() {
         let error = parse_etherscan_abi("not json").unwrap_err();
 
-        assert!(error
-            .to_string()
-            .contains("failed to parse Etherscan ABI JSON"));
+        assert!(
+            error
+                .to_string()
+                .contains("failed to parse Etherscan ABI JSON")
+        );
     }
 
     #[tokio::test]
@@ -1884,9 +2926,11 @@ mod tests {
         let error = resolver.resolve_abi(MOCK_CONTRACT, 1).await.unwrap_err();
 
         assert!(error.to_string().contains("Etherscan ABI lookup failed"));
-        assert!(error
-            .to_string()
-            .contains("Contract source code not verified"));
+        assert!(
+            error
+                .to_string()
+                .contains("Contract source code not verified")
+        );
     }
 
     #[tokio::test]
@@ -2150,10 +3194,12 @@ mod tests {
             .unwrap();
 
         assert_eq!(report.confidence, Confidence::Low);
-        assert!(report
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("classified")));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("classified"))
+        );
     }
 
     #[tokio::test]
@@ -2218,21 +3264,34 @@ mod tests {
         use rpc::MockChainReadProvider;
 
         let collection = "0x5eb82c9b5ced4c98982633976941d2cc23f4f9b9";
-        let seadrop = "0x00005ea00ac477b1030ce78506496e8c2de24bf5";
+        let seadrop = crate::platforms::seadrop::CANONICAL_SEADROP_V1;
+        let fee_recipient = crate::platforms::seadrop::CANONICAL_OPENSEA_FEE_RECIPIENT;
+        let padded_col = crate::abi::pad_address_arg(collection);
         let chain = MockChainReadProvider::new();
         chain.expect_call(
-            collection,
-            "0x60c308b6",
-            "0x".to_string() + &format!("{:0>64}", seadrop.trim_start_matches("0x")),
+            seadrop,
+            format!(
+                "{}{}",
+                crate::platforms::seadrop::get_public_drop_selector(),
+                padded_col
+            ),
+            encoded_public_drop(1_000_000_000_000_000, 5, 500),
+        );
+        // ABI-encoded address[] with 1 element: offset=0x20, len=1, elem0=fee_recipient
+        let encoded_fee_recs = format!(
+            "0x{:064x}{:064x}{}",
+            32u64,
+            1u64,
+            crate::abi::pad_address_arg(fee_recipient)
         );
         chain.expect_call(
             seadrop,
             format!(
-                "0x{:0>8}{:0>64}",
-                "8a695528",
-                collection.trim_start_matches("0x")
+                "{}{}",
+                crate::platforms::seadrop::get_allowed_fee_recipients_selector(),
+                padded_col
             ),
-            encoded_public_drop(1_000_000_000_000_000, 5, 500),
+            encoded_fee_recs,
         );
 
         let detection = crate::platforms::seadrop::detect_seadrop_target(
@@ -2247,11 +3306,15 @@ mod tests {
         assert_eq!(detection.target.platform, "OpenSeaSeaDrop");
         assert_eq!(detection.target.contract.to_lowercase(), seadrop);
         assert_eq!(detection.target.function_name, "mintPublic");
-        assert_eq!(detection.target.selector, "0x5b70ea9f");
+        assert_eq!(detection.target.selector, "0x161ac21f");
         assert!(detection.target.payable);
         assert_eq!(
             detection.target.value_wei.as_deref(),
             Some("1000000000000000")
+        );
+        assert_eq!(
+            detection.target.fee_recipient.as_deref(),
+            Some(fee_recipient)
         );
         assert_eq!(detection.sale.max_per_wallet, Some(5));
         assert_eq!(detection.sale.start_time, Some(1_700_000_000));
@@ -2260,12 +3323,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn seadrop_adapter_warns_when_seadrop_address_not_resolvable() {
+    async fn seadrop_adapter_returns_none_when_no_drop_configured_onchain() {
         use rpc::MockChainReadProvider;
 
         let collection = "0x5eb82c9b5ced4c98982633976941d2cc23f4f9b9";
         let chain = MockChainReadProvider::new();
-        chain.expect_call(collection, "0x60c308b6", "0x".to_string());
 
         let detection = crate::platforms::seadrop::detect_seadrop_target(
             collection,
@@ -2276,6 +3338,93 @@ mod tests {
         .unwrap();
 
         assert!(detection.is_none());
+    }
+
+    #[tokio::test]
+    async fn seadrop_direct_probe_detects_unverified_clone_and_allowlist() {
+        use rpc::MockChainReadProvider;
+
+        let collection = "0x1111111111111111111111111111111111111111";
+        let seadrop = crate::platforms::seadrop::CANONICAL_SEADROP_V1;
+        let padded_col = crate::abi::pad_address_arg(collection);
+        let root = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let chain = MockChainReadProvider::new();
+        chain.expect_call(
+            seadrop,
+            format!(
+                "{}{}",
+                crate::platforms::seadrop::get_allowlist_merkle_root_selector(),
+                padded_col
+            ),
+            root.to_string(),
+        );
+
+        let detection = crate::platforms::seadrop::detect_seadrop_direct(collection, &chain)
+            .await
+            .unwrap()
+            .expect("allowlist seadrop detected without ABI");
+
+        assert_eq!(detection.target.function_name, "mintAllowList");
+        assert_eq!(
+            detection.target.allowlist_merkle_root.as_deref(),
+            Some(root)
+        );
+    }
+
+    #[test]
+    fn classify_url_supports_opensea_os2_drops_and_multichain_explorers() {
+        assert_eq!(
+            classify_url("https://www.opensea.io/collection/cool-drop/drop?tab=drops"),
+            UrlKind::OpenSeaCollection {
+                slug: "cool-drop".to_string()
+            }
+        );
+        assert_eq!(
+            classify_url("https://opensea.io/drops/my-live-drop"),
+            UrlKind::OpenSeaCollection {
+                slug: "my-live-drop".to_string()
+            }
+        );
+        assert_eq!(
+            classify_url(
+                "https://opensea.io/item/base/0x5eb82c9b5ced4c98982633976941d2cc23f4f9b9/1"
+            ),
+            UrlKind::OpenSeaDrop {
+                slug: "0x5eb82c9b5ced4c98982633976941d2cc23f4f9b9".to_string(),
+                chain: "base".to_string()
+            }
+        );
+        assert_eq!(
+            infer_chain_id_from_url(
+                "https://opensea.io/item/base/0x5eb82c9b5ced4c98982633976941d2cc23f4f9b9/1"
+            ),
+            Some(8453)
+        );
+        assert_eq!(
+            classify_url(
+                "https://basescan.org/address/0x5eb82c9b5ced4c98982633976941d2cc23f4f9b9#code"
+            ),
+            UrlKind::EtherscanContract {
+                address: "0x5eb82c9b5ced4c98982633976941d2cc23f4f9b9".to_string()
+            }
+        );
+        assert_eq!(
+            infer_chain_id_from_url(
+                "https://basescan.org/address/0x5eb82c9b5ced4c98982633976941d2cc23f4f9b9"
+            ),
+            Some(8453)
+        );
+    }
+
+    #[test]
+    fn eip1167_minimal_proxy_extracts_implementation_address() {
+        let impl_hex = "5eb82c9b5ced4c98982633976941d2cc23f4f9b9";
+        let clone_bytecode =
+            format!("0x363d3d373d3d3d363d73{impl_hex}5af43d82803e903d91602b57fd5bf3");
+        assert_eq!(
+            extract_eip1167_implementation(&clone_bytecode).as_deref(),
+            Some("0x5eb82c9b5ced4c98982633976941d2cc23f4f9b9")
+        );
     }
 
     #[tokio::test]
@@ -2735,10 +3884,12 @@ mod tests {
             report.sale_state.as_ref().and_then(|sale| sale.active),
             Some(false)
         );
-        assert!(report
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("Zora public sale is not active")));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("Zora public sale is not active"))
+        );
     }
 
     #[test]
@@ -2756,14 +3907,16 @@ mod tests {
 
         let candidates = extract_custom_site_candidates(html);
 
-        assert!(!candidates
-            .iter()
-            .any(|candidate| candidate.address
-                == "0x0000000000000000000000000000000000000000"));
-        assert!(!candidates
-            .iter()
-            .any(|candidate| candidate.address
-                == "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"));
+        assert!(
+            !candidates
+                .iter()
+                .any(|candidate| candidate.address == "0x0000000000000000000000000000000000000000")
+        );
+        assert!(
+            !candidates
+                .iter()
+                .any(|candidate| candidate.address == "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2")
+        );
         assert_eq!(candidates.len(), 3);
         assert_eq!(
             candidates[0].address,
@@ -2771,9 +3924,11 @@ mod tests {
         );
         assert!(candidates[0].score >= candidates[1].score);
         assert!(candidates[1].score >= candidates[2].score);
-        assert!(candidates
-            .iter()
-            .all(|candidate| candidate.source == "custom-html"));
+        assert!(
+            candidates
+                .iter()
+                .all(|candidate| candidate.source == "custom-html")
+        );
     }
 
     #[tokio::test]
@@ -2818,12 +3973,13 @@ mod tests {
         let abi = resolver.resolve_abi(MOCK_CONTRACT, 11155111).await.unwrap();
 
         assert_eq!(abi.source, "BytecodeHeuristic");
-        assert!(abi
-            .functions
-            .iter()
-            .any(|function| function.selector == "0xa0712d68"
-                && function.name == "mint"
-                && function.inputs == vec!["uint256".to_string()]));
+        assert!(
+            abi.functions
+                .iter()
+                .any(|function| function.selector == "0xa0712d68"
+                    && function.name == "mint"
+                    && function.inputs == vec!["uint256".to_string()])
+        );
     }
 
     #[tokio::test]
@@ -2866,5 +4022,133 @@ mod tests {
         let abi = resolver.resolve_abi(MOCK_CONTRACT, 11155111).await.unwrap();
 
         assert_eq!(abi.source, "BytecodeHeuristic");
+    }
+
+    #[test]
+    fn parse_etherscan_abi_expands_recursive_tuple_components() {
+        let abi_json = r#"[
+            {
+                "type": "function",
+                "name": "claim",
+                "stateMutability": "payable",
+                "inputs": [
+                    { "name": "_receiver", "type": "address" },
+                    { "name": "_quantity", "type": "uint256" },
+                    { "name": "_currency", "type": "address" },
+                    { "name": "_pricePerToken", "type": "uint256" },
+                    {
+                        "name": "_allowlistProof",
+                        "type": "tuple",
+                        "components": [
+                            { "name": "proof", "type": "bytes32[]" },
+                            { "name": "quantityLimitPerWallet", "type": "uint256" },
+                            { "name": "pricePerToken", "type": "uint256" },
+                            { "name": "currency", "type": "address" }
+                        ]
+                    },
+                    { "name": "_data", "type": "bytes" }
+                ]
+            },
+            {
+                "type": "function",
+                "name": "batchAction",
+                "stateMutability": "nonpayable",
+                "inputs": [
+                    {
+                        "name": "items",
+                        "type": "tuple[]",
+                        "components": [
+                            { "name": "id", "type": "uint256" },
+                            {
+                                "name": "nested",
+                                "type": "tuple",
+                                "components": [
+                                    { "name": "to", "type": "address" },
+                                    { "name": "flag", "type": "bool" }
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]"#;
+
+        let funcs = parse_etherscan_abi(abi_json).expect("should parse tuple ABI");
+        assert_eq!(funcs.len(), 2);
+
+        let claim = &funcs[0];
+        assert_eq!(
+            claim.inputs,
+            vec![
+                "address",
+                "uint256",
+                "address",
+                "uint256",
+                "(bytes32[],uint256,uint256,address)",
+                "bytes"
+            ]
+        );
+        let expected_claim_sel = function_selector("claim", &claim.inputs);
+        assert_eq!(claim.selector, expected_claim_sel);
+        assert_eq!(claim.selector, "0x84bb1e42");
+
+        let batch = &funcs[1];
+        assert_eq!(batch.inputs, vec!["(uint256,(address,bool))[]"]);
+    }
+
+    #[tokio::test]
+    async fn analyze_zora_1155_emits_five_arguments() {
+        use rpc::MockChainReadProvider;
+
+        #[derive(Clone)]
+        struct Zora1155AbiResolver;
+        #[async_trait]
+        impl AbiResolver for Zora1155AbiResolver {
+            async fn resolve_abi(
+                &self,
+                _address: &str,
+                _chain_id: u64,
+            ) -> anyhow::Result<ResolvedAbi> {
+                let inputs = vec![
+                    "address".to_string(),
+                    "uint256".to_string(),
+                    "uint256".to_string(),
+                    "bytes".to_string(),
+                    "address".to_string(),
+                ];
+                Ok(ResolvedAbi {
+                    source: "etherscan".to_string(),
+                    functions: vec![FunctionDescriptor {
+                        name: "mintWithRewards".to_string(),
+                        selector: function_selector("mintWithRewards", &inputs),
+                        inputs,
+                        payable: true,
+                        visibility: "external".to_string(),
+                    }],
+                    is_proxy: false,
+                    implementation: None,
+                })
+            }
+        }
+
+        let chain = MockChainReadProvider::new();
+        chain.expect_call(
+            MOCK_CONTRACT,
+            function_selector("mintFee", &[]),
+            format!("0x{:064x}", 777_000_000_000_000u64),
+        );
+        let service =
+            DetectionService::new_with_chain(MockContractResolver, Zora1155AbiResolver, chain);
+        let report = service
+            .analyze(DetectionRequest {
+                url: MOCK_CONTRACT.to_string(),
+                chain_id: 8453,
+            })
+            .await
+            .unwrap();
+        let target = report.mint_target.expect("zora-1155 target");
+        assert_eq!(target.platform, "Zora-1155");
+        assert_eq!(target.function_name, "mintWithRewards");
+        assert_eq!(target.arguments.len(), 5);
     }
 }

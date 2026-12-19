@@ -1,3 +1,9 @@
+pub mod vault;
+pub use vault::{
+    DerivedWallet, DisperseRecipient, EncryptedVaultFile, Vault, VaultEntryMeta,
+    compute_sweep_amount, derive_hd_wallets, generate_mnemonic,
+};
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use aes::cipher::{KeyIvInit, StreamCipher};
@@ -46,6 +52,25 @@ impl NonceTracker {
         self.current.store(nonce + 1, Ordering::SeqCst);
     }
 
+    /// Synchronize the next usable nonce from `eth_getTransactionCount(..., "pending")`
+    /// without adding +1 (since `pending` already returns the next usable nonce).
+    pub fn sync_next(&self, next_nonce: u64) {
+        self.current.fetch_max(next_nonce, Ordering::SeqCst);
+    }
+
+    /// Roll back a single allocated nonce if signing or broadcast failed and no newer
+    /// nonce has been allocated since.
+    pub fn rollback(&self, allocated_nonce: u64) -> bool {
+        self.current
+            .compare_exchange(
+                allocated_nonce.saturating_add(1),
+                allocated_nonce,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
     pub fn current(&self) -> u64 {
         self.current.load(Ordering::SeqCst)
     }
@@ -78,8 +103,16 @@ pub struct KeystoreCipherParams {
 pub struct KeystoreKdfParams {
     pub dklen: usize,
     pub salt: String,
+    #[serde(default)]
     pub c: u32,
+    #[serde(default)]
     pub prf: String,
+    #[serde(default)]
+    pub n: u32,
+    #[serde(default)]
+    pub r: u32,
+    #[serde(default)]
+    pub p: u32,
 }
 
 #[derive(Debug, Error)]
@@ -221,6 +254,18 @@ impl Signer {
         signature_bytes.push(recovery_id.to_byte() + 27);
         Ok(format!("0x{}", hex::encode(signature_bytes)))
     }
+
+    /// Signs a raw 32-byte pre-hashed digest (used for EIP-712 typed data such as Seaport 1.6 orders).
+    pub fn sign_prehash(&self, digest: &[u8; 32]) -> WalletResult<String> {
+        let (signature, recovery_id) = self
+            .signing_key
+            .sign_prehash_recoverable(digest)
+            .map_err(|e| WalletError::SigningFailed(e.to_string()))?;
+
+        let mut signature_bytes = signature.to_bytes().to_vec();
+        signature_bytes.push(recovery_id.to_byte() + 27);
+        Ok(format!("0x{}", hex::encode(signature_bytes)))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -237,8 +282,8 @@ pub struct SignedTransaction {
     pub chain_id: u64,
 }
 
-    #[allow(clippy::too_many_arguments)]
-    fn rlp_encode_eip1559(
+#[allow(clippy::too_many_arguments)]
+fn rlp_encode_eip1559(
     chain_id: u64,
     nonce: u64,
     max_priority_fee_per_gas: u128,
@@ -251,8 +296,16 @@ pub struct SignedTransaction {
     signature: Option<(u64, &[u8], &[u8])>,
 ) -> Vec<u8> {
     let inner = encode_eip1559_inner(
-        chain_id, nonce, max_priority_fee_per_gas, max_fee_per_gas, gas_limit,
-        to, value, data, access_list, signature,
+        chain_id,
+        nonce,
+        max_priority_fee_per_gas,
+        max_fee_per_gas,
+        gas_limit,
+        to,
+        value,
+        data,
+        access_list,
+        signature,
     );
     // Type 0x02 envelope: 0x02 || RLP(inner)
     let mut envelope = vec![0x02];
@@ -260,8 +313,8 @@ pub struct SignedTransaction {
     envelope
 }
 
-    #[allow(clippy::too_many_arguments, clippy::vec_init_then_push)]
-    fn encode_eip1559_inner(
+#[allow(clippy::too_many_arguments, clippy::vec_init_then_push)]
+fn encode_eip1559_inner(
     chain_id: u64,
     nonce: u64,
     max_priority_fee_per_gas: u128,
@@ -287,11 +340,16 @@ pub struct SignedTransaction {
     items.push(rlp_encode_bytes(data));
     items.push(encode_access_list(access_list));
     if let Some((y_parity, r_bytes, s_bytes)) = signature {
-        items.push(rlp_encode_bytes(&[y_parity as u8]));
-        items.push(rlp_encode_bytes(r_bytes));
-        items.push(rlp_encode_bytes(s_bytes));
+        items.push(encode_uint(y_parity as u128));
+        items.push(rlp_encode_bytes(strip_leading_zeros(r_bytes)));
+        items.push(rlp_encode_bytes(strip_leading_zeros(s_bytes)));
     }
     rlp_encode_list(&items)
+}
+
+fn strip_leading_zeros(bytes: &[u8]) -> &[u8] {
+    let first_nonzero = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
+    &bytes[first_nonzero..]
 }
 
 fn encode_uint(n: u128) -> Vec<u8> {
@@ -310,7 +368,8 @@ fn encode_uint(n: u128) -> Vec<u8> {
 fn encode_access_list(access_list: &[(String, Vec<String>)]) -> Vec<u8> {
     let mut items: Vec<Vec<u8>> = Vec::new();
     for (address, storage_keys) in access_list {
-        let addr_bytes = hex::decode(address.strip_prefix("0x").unwrap_or(address)).unwrap_or_default();
+        let addr_bytes =
+            hex::decode(address.strip_prefix("0x").unwrap_or(address)).unwrap_or_default();
         let sk_items: Vec<Vec<u8>> = storage_keys
             .iter()
             .filter_map(|sk| hex::decode(sk.strip_prefix("0x").unwrap_or(sk)).ok())
@@ -321,10 +380,8 @@ fn encode_access_list(access_list: &[(String, Vec<String>)]) -> Vec<u8> {
 }
 
 fn encode_access_list_entry(address: Vec<u8>, storage_keys: Vec<Vec<u8>>) -> Vec<u8> {
-    let mut items: Vec<Vec<u8>> = vec![rlp_encode_bytes(&address)];
-    for sk in storage_keys {
-        items.push(rlp_encode_bytes(&sk));
-    }
+    let encoded_keys: Vec<Vec<u8>> = storage_keys.iter().map(|sk| rlp_encode_bytes(sk)).collect();
+    let items: Vec<Vec<u8>> = vec![rlp_encode_bytes(&address), rlp_encode_list(&encoded_keys)];
     rlp_encode_list(&items)
 }
 
@@ -369,12 +426,7 @@ fn encode_length(n: usize) -> Vec<u8> {
     } else if n < 0x1000000 {
         vec![(n >> 16) as u8, (n >> 8) as u8, n as u8]
     } else {
-        vec![
-            (n >> 24) as u8,
-            (n >> 16) as u8,
-            (n >> 8) as u8,
-            n as u8,
-        ]
+        vec![(n >> 24) as u8, (n >> 16) as u8, (n >> 8) as u8, n as u8]
     }
 }
 
@@ -410,7 +462,9 @@ impl KeystoreWallet {
         chain_id: u64,
     ) -> WalletResult<Self> {
         if keystore.version != 3 {
-            return Err(WalletError::InvalidFormat("unsupported keystore version".into()));
+            return Err(WalletError::InvalidFormat(
+                "unsupported keystore version".into(),
+            ));
         }
         let crypto = &keystore.crypto;
         if crypto.cipher != "aes-128-ctr" {
@@ -419,21 +473,55 @@ impl KeystoreWallet {
                 crypto.cipher
             )));
         }
-        let salt = hex::decode(&crypto.kdfparams.salt).map_err(|e| WalletError::DecryptFailed(e.to_string()))?;
-        let iv = hex::decode(&crypto.cipherparams.iv).map_err(|e| WalletError::DecryptFailed(e.to_string()))?;
-        let ciphertext = hex::decode(&crypto.ciphertext).map_err(|e| WalletError::DecryptFailed(e.to_string()))?;
-        let expected_mac = hex::decode(&crypto.mac).map_err(|e| WalletError::DecryptFailed(e.to_string()))?;
+        let salt = hex::decode(&crypto.kdfparams.salt)
+            .map_err(|e| WalletError::DecryptFailed(e.to_string()))?;
+        let iv = hex::decode(&crypto.cipherparams.iv)
+            .map_err(|e| WalletError::DecryptFailed(e.to_string()))?;
+        let ciphertext = hex::decode(&crypto.ciphertext)
+            .map_err(|e| WalletError::DecryptFailed(e.to_string()))?;
+        let expected_mac =
+            hex::decode(&crypto.mac).map_err(|e| WalletError::DecryptFailed(e.to_string()))?;
 
-        let derived_key = match crypto.kdf.as_str() {
+        if crypto.kdfparams.dklen != 32 {
+            return Err(WalletError::InvalidFormat(format!(
+                "unsupported dklen: {} (expected 32)",
+                crypto.kdfparams.dklen
+            )));
+        }
+
+        let mut derived_key = zeroize::Zeroizing::new([0u8; 32]);
+        match crypto.kdf.as_str() {
             "pbkdf2" => {
                 let c = crypto.kdfparams.c;
-                pbkdf2_hmac_array::<sha2::Sha256, 32>(password.as_bytes(), &salt, c)
+                if c == 0 {
+                    return Err(WalletError::InvalidFormat(
+                        "invalid pbkdf2 iteration count: 0".into(),
+                    ));
+                }
+                let key = pbkdf2_hmac_array::<sha2::Sha256, 32>(password.as_bytes(), &salt, c);
+                derived_key.copy_from_slice(&key);
             }
             "scrypt" => {
-                return Err(WalletError::DecryptFailed("scrypt not implemented".into()));
+                let n = crypto.kdfparams.n;
+                if n == 0 || !n.is_power_of_two() {
+                    return Err(WalletError::InvalidFormat(format!(
+                        "invalid scrypt n parameter: {n}"
+                    )));
+                }
+                let log_n = n.trailing_zeros() as u8;
+                let r = crypto.kdfparams.r;
+                let p = crypto.kdfparams.p;
+                let params = scrypt::Params::new(log_n, r, p, 32).map_err(|e| {
+                    WalletError::InvalidFormat(format!("invalid scrypt params: {e}"))
+                })?;
+                scrypt::scrypt(password.as_bytes(), &salt, &params, derived_key.as_mut())
+                    .map_err(|e| WalletError::DecryptFailed(format!("scrypt failed: {e}")))?;
             }
             _ => {
-                return Err(WalletError::InvalidFormat(format!("unsupported KDF: {}", crypto.kdf)));
+                return Err(WalletError::InvalidFormat(format!(
+                    "unsupported KDF: {}",
+                    crypto.kdf
+                )));
             }
         };
 
@@ -443,11 +531,13 @@ impl KeystoreWallet {
         mac_input.extend_from_slice(mac_key);
         mac_input.extend_from_slice(&ciphertext);
         let mac = Keccak256::digest(&mac_input);
-        if mac.as_slice() != expected_mac.as_slice() {
-            return Err(WalletError::DecryptFailed("MAC mismatch - wrong password".into()));
+        if !constant_time_eq(mac.as_slice(), expected_mac.as_slice()) {
+            return Err(WalletError::DecryptFailed(
+                "MAC mismatch - wrong password".into(),
+            ));
         }
 
-        let decrypted = aes128_ctr_decrypt(enc_key, &iv, &ciphertext)?;
+        let decrypted = zeroize::Zeroizing::new(aes128_ctr_decrypt(enc_key, &iv, &ciphertext)?);
 
         if decrypted.len() < 32 {
             return Err(WalletError::DecryptFailed(
@@ -455,17 +545,49 @@ impl KeystoreWallet {
             ));
         }
 
-        let mut private_key_bytes = [0u8; 32];
+        let mut private_key_bytes = zeroize::Zeroizing::new([0u8; 32]);
         private_key_bytes.copy_from_slice(&decrypted[..32]);
 
         let signer = Signer::from_private_key(&private_key_bytes, chain_id)?;
 
-        Ok(Self { signer: Some(signer) })
+        let expected_addr = keystore
+            .address
+            .trim()
+            .trim_start_matches("0x")
+            .to_ascii_lowercase();
+        if !expected_addr.is_empty() {
+            let derived_addr = signer
+                .address()
+                .trim_start_matches("0x")
+                .to_ascii_lowercase();
+            if derived_addr != expected_addr {
+                return Err(WalletError::DecryptFailed(format!(
+                    "keystore address mismatch: expected 0x{expected_addr}, derived 0x{derived_addr}"
+                )));
+            }
+        }
+
+        Ok(Self {
+            signer: Some(signer),
+        })
     }
 
     pub fn signer(&self) -> WalletResult<&Signer> {
-        self.signer.as_ref().ok_or(WalletError::DecryptFailed("no signer loaded".into()))
+        self.signer
+            .as_ref()
+            .ok_or(WalletError::DecryptFailed("no signer loaded".into()))
     }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 impl Default for KeystoreWallet {
@@ -495,7 +617,16 @@ mod tests {
         let data = [0xde, 0xad, 0xbe, 0xef];
 
         let signed = signer
-            .sign_eip1559(5, 1_000_000_000, 2_000_000_000, 180_000, Some(to), 1, &data, &[])
+            .sign_eip1559(
+                5,
+                1_000_000_000,
+                2_000_000_000,
+                180_000,
+                Some(to),
+                1,
+                &data,
+                &[],
+            )
             .unwrap();
 
         let unsigned = rlp_encode_eip1559(
@@ -511,8 +642,10 @@ mod tests {
             None,
         );
         let digest = Keccak256::digest(&unsigned);
-        let (signature, recovery_id) =
-            signer.signing_key.sign_prehash_recoverable(&digest).unwrap();
+        let (signature, recovery_id) = signer
+            .signing_key
+            .sign_prehash_recoverable(&digest)
+            .unwrap();
         let sig_bytes = signature.to_bytes();
         let (r_bytes, s_bytes) = sig_bytes.split_at(32);
 
@@ -623,10 +756,11 @@ mod tests {
         mac_input.extend_from_slice(&ciphertext);
         let mac = Keccak256::digest(&mac_input);
 
+        let expected = Signer::from_private_key(&key_bytes, 11155111).unwrap();
         let keystore = Keystore {
             version: 3,
             id: Uuid::new_v4().to_string(),
-            address: "0x0000000000000000000000000000000000000000".to_string(),
+            address: expected.address().to_string(),
             crypto: KeystoreCrypto {
                 cipher: "aes-128-ctr".to_string(),
                 ciphertext: hex::encode(&ciphertext),
@@ -639,6 +773,9 @@ mod tests {
                     salt: hex::encode(salt),
                     c,
                     prf: "hmac-sha256".to_string(),
+                    n: 0,
+                    r: 0,
+                    p: 0,
                 },
                 mac: hex::encode(mac),
             },
@@ -646,9 +783,119 @@ mod tests {
 
         let wallet = KeystoreWallet::load_from_keystore(&keystore, password, 11155111).unwrap();
         let signer = wallet.signer().unwrap();
-        let expected = Signer::from_private_key(&key_bytes, 11155111).unwrap();
         assert_eq!(signer.address(), expected.address());
         assert_eq!(signer.chain_id(), 11155111);
+    }
+
+    #[test]
+    fn rlp_eip1559_encodes_canonical_y_parity_and_strips_leading_zeros() {
+        let mut r = [0u8; 32];
+        r[1] = 0x12;
+        r[31] = 0x34;
+        let mut s = [0u8; 32];
+        s[31] = 0x05;
+
+        let inner_y0 =
+            encode_eip1559_inner(1, 0, 1, 2, 21_000, None, 0, &[], &[], Some((0, &r, &s)));
+        // Expected tail: y_parity=0 -> 0x80, r (31 bytes) -> 0x9f || r[1..], s (1 byte 0x05) -> 0x05
+        let mut expected_tail = vec![0x80, 0x80 + 31];
+        expected_tail.extend_from_slice(&r[1..]);
+        expected_tail.push(0x05);
+        assert!(inner_y0.ends_with(&expected_tail));
+
+        let inner_y1 =
+            encode_eip1559_inner(1, 0, 1, 2, 21_000, None, 0, &[], &[], Some((1, &r, &s)));
+        let mut expected_tail_y1 = vec![0x01, 0x80 + 31];
+        expected_tail_y1.extend_from_slice(&r[1..]);
+        expected_tail_y1.push(0x05);
+        assert!(inner_y1.ends_with(&expected_tail_y1));
+    }
+
+    #[test]
+    fn rlp_access_list_nests_storage_keys_in_list() {
+        let addr = "0x1111111111111111111111111111111111111111".to_string();
+        let sk1 = format!("0x{}", "aa".repeat(32));
+        let sk2 = format!("0x{}", "bb".repeat(32));
+        let encoded = encode_access_list(&[(addr.clone(), vec![sk1.clone(), sk2.clone()])]);
+
+        let addr_bytes = hex::decode(&addr[2..]).unwrap();
+        let sk1_bytes = hex::decode(&sk1[2..]).unwrap();
+        let sk2_bytes = hex::decode(&sk2[2..]).unwrap();
+        let expected_keys_list =
+            rlp_encode_list(&[rlp_encode_bytes(&sk1_bytes), rlp_encode_bytes(&sk2_bytes)]);
+        let expected_entry = rlp_encode_list(&[rlp_encode_bytes(&addr_bytes), expected_keys_list]);
+        let expected = rlp_encode_list(&[expected_entry]);
+        assert_eq!(encoded, expected);
+    }
+
+    #[test]
+    fn nonce_tracker_sync_next_and_rollback() {
+        let tracker = NonceTracker::new(2);
+        tracker.sync_next(10);
+        assert_eq!(tracker.current(), 10);
+        assert_eq!(tracker.next(), 10);
+        assert_eq!(tracker.current(), 11);
+        assert!(tracker.rollback(10));
+        assert_eq!(tracker.current(), 10);
+        assert_eq!(tracker.next(), 10);
+        // sync_next never decreases
+        tracker.sync_next(5);
+        assert_eq!(tracker.current(), 11);
+    }
+
+    #[test]
+    fn keystore_rejects_zero_c_bad_dklen_and_address_mismatch() {
+        let key_bytes = [7u8; 32];
+        let password = "pw";
+        let salt = [9u8; 32];
+        let iv = [3u8; 16];
+        let c = 16;
+        let derived = pbkdf2_hmac_array::<sha2::Sha256, 32>(password.as_bytes(), &salt, c);
+        let (enc_key, mac_key) = derived.split_at(16);
+        type Aes128Ctr = ctr::Ctr128BE<aes::Aes128>;
+        let mut cipher = Aes128Ctr::new_from_slices(enc_key, &iv).unwrap();
+        let mut ciphertext = key_bytes.to_vec();
+        cipher.apply_keystream(&mut ciphertext);
+        let mut mac_input = Vec::new();
+        mac_input.extend_from_slice(mac_key);
+        mac_input.extend_from_slice(&ciphertext);
+        let mac = Keccak256::digest(&mac_input);
+
+        let base = Keystore {
+            version: 3,
+            id: Uuid::new_v4().to_string(),
+            address: "0x0000000000000000000000000000000000000001".to_string(),
+            crypto: KeystoreCrypto {
+                cipher: "aes-128-ctr".to_string(),
+                ciphertext: hex::encode(&ciphertext),
+                cipherparams: KeystoreCipherParams {
+                    iv: hex::encode(iv),
+                },
+                kdf: "pbkdf2".to_string(),
+                kdfparams: KeystoreKdfParams {
+                    dklen: 32,
+                    salt: hex::encode(salt),
+                    c,
+                    prf: "hmac-sha256".to_string(),
+                    n: 0,
+                    r: 0,
+                    p: 0,
+                },
+                mac: hex::encode(mac),
+            },
+        };
+        // Address mismatch fails
+        assert!(KeystoreWallet::load_from_keystore(&base, password, 1).is_err());
+
+        // c == 0 fails
+        let mut zero_c = base.clone();
+        zero_c.crypto.kdfparams.c = 0;
+        assert!(KeystoreWallet::load_from_keystore(&zero_c, password, 1).is_err());
+
+        // dklen != 32 fails
+        let mut bad_dklen = base;
+        bad_dklen.crypto.kdfparams.dklen = 16;
+        assert!(KeystoreWallet::load_from_keystore(&bad_dklen, password, 1).is_err());
     }
 
     #[test]
@@ -660,13 +907,19 @@ mod tests {
             crypto: KeystoreCrypto {
                 cipher: "aes-128-ctr".to_string(),
                 ciphertext: "deadbeef".to_string(),
-                cipherparams: KeystoreCipherParams { iv: "00000000000000000000000000000000".to_string() },
+                cipherparams: KeystoreCipherParams {
+                    iv: "00000000000000000000000000000000".to_string(),
+                },
                 kdf: "pbkdf2".to_string(),
                 kdfparams: KeystoreKdfParams {
                     dklen: 32,
-                    salt: "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+                    salt: "0000000000000000000000000000000000000000000000000000000000000000"
+                        .to_string(),
                     c: 262144,
                     prf: "hmac-sha256".to_string(),
+                    n: 0,
+                    r: 0,
+                    p: 0,
                 },
                 mac: "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
             },
@@ -680,14 +933,12 @@ mod tests {
         // NIST SP 800-38A AES-128-CTR F.5.1 vector
         let key = hex::decode("2b7e151628aed2a6abf7158809cf4f3c").unwrap();
         let iv = hex::decode("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff").unwrap();
-        let plaintext = hex::decode(
-            "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51",
-        )
-        .unwrap();
-        let expected_ciphertext = hex::decode(
-            "874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff",
-        )
-        .unwrap();
+        let plaintext =
+            hex::decode("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51")
+                .unwrap();
+        let expected_ciphertext =
+            hex::decode("874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff")
+                .unwrap();
 
         // CTR is symmetric: encrypting ciphertext yields plaintext
         let decrypted = aes128_ctr_decrypt(&key, &iv, &expected_ciphertext).unwrap();

@@ -1,0 +1,18 @@
+[package]
+name = "simulator"
+version = "0.1.0"
+edition.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+alloy-primitives = { workspace = true }
+anyhow = { workspace = true }
+hex = { workspace = true }
+revm = { workspace = true }
+rpc = { path = "../rpc" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }

@@ -1,0 +1,30 @@
+[package]
+name = "desktop"
+version = "0.1.0"
+edition.workspace = true
+
+[[bin]]
+name = "mastermint-app"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+chrono = { workspace = true }
+detection = { path = "../detection" }
+engine = { path = "../engine" }
+iced = { workspace = true }
+iced_aw = { version = "0.14.1", default-features = false, features = ["spinner", "badge"] }
+iced_fonts = { version = "0.3.0", features = ["lucide"] }
+iced_toaster = "0.2.0"
+mastermint_core = { package = "core", path = "../core" }
+rpc = { path = "../rpc" }
+secrecy = { workspace = true }
+serde_json = { workspace = true }
+simulator = { path = "../simulator" }
+storage = { path = "../storage" }
+telegram-bot = { path = "../telegram-bot" }
+tokio = { workspace = true }
+uuid = { workspace = true }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

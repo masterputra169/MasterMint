@@ -4,9 +4,7 @@ use aes::cipher::{KeyIvInit, StreamCipher};
 use pbkdf2::pbkdf2_hmac_array;
 use sha3::{Digest, Keccak256};
 use uuid::Uuid;
-use wallet::{
-    Keystore, KeystoreCipherParams, KeystoreCrypto, KeystoreKdfParams, Signer,
-};
+use wallet::{Keystore, KeystoreCipherParams, KeystoreCrypto, KeystoreKdfParams, Signer};
 
 fn random_bytes(len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);
@@ -72,6 +70,9 @@ fn main() -> anyhow::Result<()> {
                 salt: hex::encode(&salt),
                 c,
                 prf: "hmac-sha256".to_string(),
+                n: 0,
+                r: 0,
+                p: 0,
             },
             mac: hex::encode(mac),
         },

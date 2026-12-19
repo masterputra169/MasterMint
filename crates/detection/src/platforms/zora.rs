@@ -1,6 +1,6 @@
 use rpc::ChainReadProvider;
 
-use crate::{function_selector, ResolvedAbi};
+use crate::{ResolvedAbi, function_selector};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZoraTarget {
@@ -23,7 +23,13 @@ pub struct ZoraDetection {
 }
 
 pub fn is_zora_drop(abi: &ResolvedAbi) -> bool {
-    has_function(abi, "purchase", 1) && has_function(abi, "saleDetails", 0)
+    (has_function(abi, "purchase", 1) && has_function(abi, "saleDetails", 0))
+        || is_zora_creator_1155(abi)
+}
+
+pub fn is_zora_creator_1155(abi: &ResolvedAbi) -> bool {
+    has_function(abi, "mintWithRewards", 5)
+        || (has_function(abi, "mint", 5) && has_function(abi, "mintFee", 0))
 }
 
 pub async fn detect_zora_target<C>(
@@ -36,6 +42,67 @@ where
 {
     if !is_zora_drop(abi) {
         return Ok(None);
+    }
+
+    if is_zora_creator_1155(abi)
+        && !(has_function(abi, "purchase", 1) && has_function(abi, "saleDetails", 0))
+    {
+        let mint_fee_sel = function_selector("mintFee", &[]);
+        let fee_wei = chain
+            .eth_call(contract, &mint_fee_sel)
+            .await
+            .ok()
+            .and_then(|hex| {
+                let body = hex.trim().strip_prefix("0x").unwrap_or(&hex);
+                read_word(body, 0).map(word_to_decimal)
+            })
+            .or_else(|| Some("777000000000000".to_string())); // canonical 0.000777 ETH Zora protocol reward
+        let (fn_name, selector) = if has_function(abi, "mintWithRewards", 5) {
+            (
+                "mintWithRewards".to_string(),
+                function_selector(
+                    "mintWithRewards",
+                    &[
+                        "address".to_string(),
+                        "uint256".to_string(),
+                        "uint256".to_string(),
+                        "bytes".to_string(),
+                        "address".to_string(),
+                    ],
+                ),
+            )
+        } else {
+            (
+                "mint".to_string(),
+                function_selector(
+                    "mint",
+                    &[
+                        "address".to_string(),
+                        "uint256".to_string(),
+                        "uint256".to_string(),
+                        "address[]".to_string(),
+                        "bytes".to_string(),
+                    ],
+                ),
+            )
+        };
+        return Ok(Some(ZoraDetection {
+            target: ZoraTarget {
+                platform: "Zora-1155".to_string(),
+                contract: contract.to_string(),
+                function_name: fn_name,
+                selector,
+                payable: true,
+                value_wei: fee_wei,
+                max_per_wallet: None,
+                active: Some(true),
+                start_time: None,
+                end_time: None,
+            },
+            warnings: vec![
+                "Zora Creator 1155 detected: value includes Zora protocol mintFee (default 0.000777 ETH)".to_string(),
+            ],
+        }));
     }
 
     let sale_details_selector = function_selector("saleDetails", &[]);

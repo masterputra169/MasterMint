@@ -1,6 +1,6 @@
-use criterion::{criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
-use tx_pipeline::{encode_calldata, function_selector, CallArg};
+use tx_pipeline::{CallArg, encode_calldata, function_selector};
 
 fn bench_calldata(c: &mut Criterion) {
     c.bench_function("function_selector_mint", |b| {

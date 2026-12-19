@@ -3,9 +3,9 @@ use rpc::JsonRpcProvider;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let url = std::env::args().nth(1).unwrap_or_else(|| {
-        "https://ethereum-sepolia-rpc.publicnode.com".to_string()
-    });
+    let url = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "https://ethereum-sepolia-rpc.publicnode.com".to_string());
     let provider = JsonRpcProvider::new(url)?;
 
     let weth_sepolia = "0x7b79995e5f793A07Bc00c21412e50Ecae098E7f9";

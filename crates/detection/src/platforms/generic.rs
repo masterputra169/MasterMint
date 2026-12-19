@@ -1,6 +1,6 @@
 use rpc::ChainReadProvider;
 
-use crate::{function_selector, FunctionDescriptor, ResolvedAbi, SaleState};
+use crate::{FunctionDescriptor, ResolvedAbi, SaleState, function_selector};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GenericSaleDetection {
