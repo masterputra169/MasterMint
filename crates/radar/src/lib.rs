@@ -355,7 +355,7 @@ mod tests {
         let erc20_tok = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
         server.mock(|when, then| {
-            when.method(POST).body_contains("eth_blockNumber");
+            when.method(POST).body_includes("eth_blockNumber");
             then.status(200).json_body(json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -364,7 +364,7 @@ mod tests {
         });
 
         server.mock(|when, then| {
-            when.method(POST).body_contains(TRANSFER_TOPIC0);
+            when.method(POST).body_includes(TRANSFER_TOPIC0);
             then.status(200).json_body(json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -406,7 +406,7 @@ mod tests {
         });
 
         server.mock(|when, then| {
-            when.method(POST).body_contains(TRANSFER_SINGLE_TOPIC0);
+            when.method(POST).body_includes(TRANSFER_SINGLE_TOPIC0);
             then.status(200).json_body(json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -433,7 +433,7 @@ mod tests {
         let nft_1155 = "0xcccccccccccccccccccccccccccccccccccccccc";
 
         server.mock(|when, then| {
-            when.method(POST).body_contains("eth_blockNumber");
+            when.method(POST).body_includes("eth_blockNumber");
             then.status(200).json_body(json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -441,7 +441,7 @@ mod tests {
             }));
         });
         server.mock(|when, then| {
-            when.method(POST).body_contains(TRANSFER_TOPIC0);
+            when.method(POST).body_includes(TRANSFER_TOPIC0);
             then.status(200).json_body(json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -449,7 +449,7 @@ mod tests {
             }));
         });
         server.mock(|when, then| {
-            when.method(POST).body_contains(TRANSFER_BATCH_TOPIC0);
+            when.method(POST).body_includes(TRANSFER_BATCH_TOPIC0);
             then.status(200).json_body(json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -496,12 +496,12 @@ mod tests {
     async fn radar_fallback_tries_next_endpoint_and_surfaces_rpc_error() {
         let bad = MockServer::start();
         bad.mock(|when, then| {
-            when.method(POST).body_contains("eth_blockNumber");
+            when.method(POST).body_includes("eth_blockNumber");
             then.status(200)
                 .json_body(json!({"jsonrpc":"2.0","id":1,"result":"0x10"}));
         });
         bad.mock(|when, then| {
-            when.method(POST).body_contains("eth_getLogs");
+            when.method(POST).body_includes("eth_getLogs");
             then.status(200).json_body(json!({
                 "jsonrpc":"2.0",
                 "id":1,
@@ -511,12 +511,12 @@ mod tests {
 
         let good = MockServer::start();
         good.mock(|when, then| {
-            when.method(POST).body_contains("eth_blockNumber");
+            when.method(POST).body_includes("eth_blockNumber");
             then.status(200)
                 .json_body(json!({"jsonrpc":"2.0","id":1,"result":"0x10"}));
         });
         good.mock(|when, then| {
-            when.method(POST).body_contains("eth_getLogs");
+            when.method(POST).body_includes("eth_getLogs");
             then.status(200)
                 .json_body(json!({"jsonrpc":"2.0","id":1,"result":[]}));
         });

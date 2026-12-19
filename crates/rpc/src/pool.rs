@@ -570,7 +570,7 @@ mod tests {
             .mock_async(|when, then| {
                 when.method(POST)
                     .path("/")
-                    .json_body_partial(r#"{"method":"eth_blockNumber"}"#);
+                    .json_body_includes(r#"{"method":"eth_blockNumber"}"#);
                 then.status(200)
                     .json_body(serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": "0x100" }));
             })
@@ -617,7 +617,7 @@ mod tests {
         good.mock_async(|when, then| {
             when.method(POST)
                 .path("/")
-                .json_body_partial(r#"{"method":"eth_sendRawTransaction"}"#);
+                .json_body_includes(r#"{"method":"eth_sendRawTransaction"}"#);
             then.status(200)
                 .json_body(serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": "0xabc123" }));
         })

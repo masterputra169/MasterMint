@@ -4294,7 +4294,7 @@ mod tests {
         rpc.mock_async(|when, then| {
             when.method(POST)
                 .path("/")
-                .json_body_partial(r#"{"method":"eth_feeHistory"}"#);
+                .json_body_includes(r#"{"method":"eth_feeHistory"}"#);
             then.status(200).json_body(serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -4310,7 +4310,7 @@ mod tests {
         rpc.mock_async(|when, then| {
             when.method(POST)
                 .path("/")
-                .json_body_partial(r#"{"method":"eth_call"}"#);
+                .json_body_includes(r#"{"method":"eth_call"}"#);
             then.status(200)
                 .json_body(serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": "0x" }));
         })
@@ -4318,7 +4318,7 @@ mod tests {
         rpc.mock_async(|when, then| {
             when.method(POST)
                 .path("/")
-                .json_body_partial(r#"{"method":"eth_estimateGas"}"#);
+                .json_body_includes(r#"{"method":"eth_estimateGas"}"#);
             then.status(200)
                 .json_body(serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": "0x249f0" }));
         })
@@ -4390,7 +4390,7 @@ mod tests {
         rpc.mock_async(|when, then| {
             when.method(POST)
                 .path("/")
-                .json_body_partial(r#"{"method":"eth_feeHistory"}"#);
+                .json_body_includes(r#"{"method":"eth_feeHistory"}"#);
             then.status(200).json_body(serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -4406,7 +4406,7 @@ mod tests {
         rpc.mock_async(|when, then| {
             when.method(POST)
                 .path("/")
-                .json_body_partial(r#"{"method":"eth_call"}"#);
+                .json_body_includes(r#"{"method":"eth_call"}"#);
             then.status(200)
                 .json_body(serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": "0x" }));
         })
@@ -4414,7 +4414,7 @@ mod tests {
         rpc.mock_async(|when, then| {
             when.method(POST)
                 .path("/")
-                .json_body_partial(r#"{"method":"eth_estimateGas"}"#);
+                .json_body_includes(r#"{"method":"eth_estimateGas"}"#);
             then.status(200)
                 .json_body(serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": "0x186a0" }));
         })
@@ -4422,7 +4422,7 @@ mod tests {
         rpc.mock_async(|when, then| {
             when.method(POST)
                 .path("/")
-                .json_body_partial(r#"{"method":"eth_getTransactionCount"}"#);
+                .json_body_includes(r#"{"method":"eth_getTransactionCount"}"#);
             then.status(200)
                 .json_body(serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": "0x3" }));
         })
@@ -4430,7 +4430,7 @@ mod tests {
         rpc.mock_async(|when, then| {
             when.method(POST)
                 .path("/")
-                .json_body_partial(r#"{"method":"eth_sendRawTransaction"}"#);
+                .json_body_includes(r#"{"method":"eth_sendRawTransaction"}"#);
             then.status(200).json_body(
                 serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": "0xmintedhash" }),
             );
@@ -4439,7 +4439,7 @@ mod tests {
         rpc.mock_async(|when, then| {
             when.method(POST)
                 .path("/")
-                .json_body_partial(r#"{"method":"eth_getTransactionReceipt"}"#);
+                .json_body_includes(r#"{"method":"eth_getTransactionReceipt"}"#);
             then.status(200).json_body(serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -4514,7 +4514,7 @@ mod tests {
         rpc.mock_async(|when, then| {
             when.method(POST)
                 .path("/")
-                .json_body_partial(r#"{"method":"eth_feeHistory"}"#);
+                .json_body_includes(r#"{"method":"eth_feeHistory"}"#);
             then.status(200).json_body(serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -4579,7 +4579,7 @@ mod tests {
         rpc.mock_async(|when, then| {
             when.method(POST)
                 .path("/")
-                .json_body_partial(r#"{"method":"eth_feeHistory"}"#);
+                .json_body_includes(r#"{"method":"eth_feeHistory"}"#);
             then.status(200).json_body(serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -4595,7 +4595,7 @@ mod tests {
         rpc.mock_async(|when, then| {
             when.method(POST)
                 .path("/")
-                .json_body_partial(r#"{"method":"eth_getTransactionCount"}"#);
+                .json_body_includes(r#"{"method":"eth_getTransactionCount"}"#);
             then.status(200)
                 .json_body(serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": "0x1" }));
         })
@@ -4603,7 +4603,7 @@ mod tests {
         rpc.mock_async(|when, then| {
             when.method(POST)
                 .path("/")
-                .json_body_partial(r#"{"method":"eth_sendRawTransaction"}"#);
+                .json_body_includes(r#"{"method":"eth_sendRawTransaction"}"#);
             then.status(200)
                 .json_body(serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": "0xok1" }));
         })

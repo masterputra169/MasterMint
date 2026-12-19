@@ -943,7 +943,7 @@ mod tests {
         server.mock(|when, then| {
             when.method(POST)
                 .path("/")
-                .json_body_partial(r#"{"method":"eth_chainId"}"#);
+                .json_body_includes(r#"{"method":"eth_chainId"}"#);
             then.status(200).json_body(serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": 1,

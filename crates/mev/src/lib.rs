@@ -494,7 +494,7 @@ mod tests {
                 when.method(POST)
                     .path("/")
                     .header_exists("X-Flashbots-Signature")
-                    .json_body_partial(r#"{"method":"eth_sendBundle"}"#);
+                    .json_body_includes(r#"{"method":"eth_sendBundle"}"#);
                 then.status(200)
                     .json_body(serde_json::json!({ "result": { "bundleHash": bundle_hash } }));
             })
@@ -503,7 +503,7 @@ mod tests {
             .mock_async(|when, then| {
                 when.method(POST)
                     .path("/")
-                    .json_body_partial(r#"{"method":"eth_sendPrivateTransaction"}"#);
+                    .json_body_includes(r#"{"method":"eth_sendPrivateTransaction"}"#);
                 then.status(200)
                     .json_body(serde_json::json!({ "result": "0xprivatehash" }));
             })
@@ -512,7 +512,7 @@ mod tests {
             .mock_async(|when, then| {
                 when.method(POST)
                     .path("/")
-                    .json_body_partial(r#"{"method":"mev_sendBundle"}"#);
+                    .json_body_includes(r#"{"method":"mev_sendBundle"}"#);
                 then.status(200)
                     .json_body(serde_json::json!({ "result": { "bundleHash": "0xmevshare" } }));
             })

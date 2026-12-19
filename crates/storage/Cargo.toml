@@ -7,7 +7,6 @@ edition.workspace = true
 doctest = false
 
 [dependencies]
-anyhow = { workspace = true }
 chrono = { workspace = true }
 mastermint_core = { package = "core", path = "../core" }
 directories = { workspace = true }

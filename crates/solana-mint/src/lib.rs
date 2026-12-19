@@ -1132,7 +1132,7 @@ mod tests {
         let encoded_data = BASE64_STANDARD.encode(&raw);
 
         server.mock(|when, then| {
-            when.method(POST).body_contains("getAccountInfo");
+            when.method(POST).body_includes("getAccountInfo");
             then.status(200).json_body(json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -1147,7 +1147,7 @@ mod tests {
 
         let fake_blockhash = bs58::encode([9u8; 32]).into_string();
         server.mock(|when, then| {
-            when.method(POST).body_contains("getLatestBlockhash");
+            when.method(POST).body_includes("getLatestBlockhash");
             then.status(200).json_body(json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -1156,7 +1156,7 @@ mod tests {
         });
 
         server.mock(|when, then| {
-            when.method(POST).body_contains("simulateTransaction");
+            when.method(POST).body_includes("simulateTransaction");
             then.status(200).json_body(json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -1171,7 +1171,7 @@ mod tests {
         });
 
         server.mock(|when, then| {
-            when.method(POST).body_contains("sendBundle");
+            when.method(POST).body_includes("sendBundle");
             then.status(200).json_body(json!({
                 "jsonrpc": "2.0",
                 "id": 1,

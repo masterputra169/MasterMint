@@ -2820,7 +2820,7 @@ mod tests {
         let abi = resolver.resolve_abi(MOCK_CONTRACT, 1).await.unwrap();
 
         sourcify_mock.assert();
-        etherscan_mock.assert_hits(0);
+        etherscan_mock.assert_calls(0);
         assert_eq!(abi.source, "SourcifyVerified");
     }
 
@@ -3145,7 +3145,7 @@ mod tests {
             .await
             .unwrap();
 
-        reservoir.assert_hits(0);
+        reservoir.assert_calls(0);
         assert_eq!(contracts[0].source, "direct");
     }
 
