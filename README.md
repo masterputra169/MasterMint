@@ -46,13 +46,18 @@ New to NFT minting? Open the full illustrated walkthrough in **[docs/GUIDE.md](d
 
 ![Simple Mode 4-Step Workflow](assets/guide-4steps.png)
 
-## Quick Start (Prebuilt Windows Binaries)
+## Quick Start — Which File Should I Download?
 
-Download the latest release from [GitHub Releases](https://github.com/masterputra169/MasterMint/releases/latest):
+Download from [GitHub Releases](https://github.com/masterputra169/MasterMint/releases/latest). The three files have distinct purposes:
 
-- `MasterMint-Setup.exe` — Self-contained 100% pure-Rust Windows installer (Desktop & Start Menu shortcuts + adds `mastermint` CLI to User PATH).
-- `mastermint-app.exe` — Portable desktop GUI app.
-- `mastermint.exe` — Portable CLI & MCP server.
+| File | Type | How to Use |
+| :--- | :--- | :--- |
+| **`MasterMint-Setup.exe`** | **Windows Installer** | Recommended. Installs both the GUI app and CLI into `%LOCALAPPDATA%\Programs\MasterMint`, creates Desktop/Start Menu shortcuts, and adds `mastermint` to your User PATH. |
+| **`mastermint-app.exe`** | **Desktop GUI App** | Double-click to open the graphical MasterMint window (Simple Mode + Pro Mode). |
+| **`mastermint.exe`** | **CLI & MCP Server (Terminal)** | Run from PowerShell / Command Prompt (not a GUI window). Used for scripts, JSON automation, and AI agents (`mastermint.exe mcp serve`). |
+
+> **Where is the CLI after installing with `MasterMint-Setup.exe`?**  
+> It is saved at `%LOCALAPPDATA%\Programs\MasterMint\mastermint.exe` and automatically added to your User `PATH`, so you can open a new terminal and run `mastermint --help` from any folder.
 
 ## Workspace Architecture
 

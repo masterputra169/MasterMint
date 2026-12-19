@@ -50,6 +50,14 @@ Before using real funds on Mainnet, test everything on **Base Sepolia** (`84532`
 
 Switch between **Simple** and **Pro** mode anytime in the top bar — both share the same safe pure-Rust engine.
 
+### Desktop GUI vs CLI — Which `.exe` Is Which?
+
+| File | Purpose | Where It Lives After Setup |
+| :--- | :--- | :--- |
+| **`MasterMint-Setup.exe`** | Installer (bundles both GUI + CLI) | Run once to install |
+| **`mastermint-app.exe`** | **Desktop GUI** (double-click window) | `%LOCALAPPDATA%\Programs\MasterMint\mastermint-app.exe` |
+| **`mastermint.exe`** | **CLI & MCP Server** (terminal only) | `%LOCALAPPDATA%\Programs\MasterMint\mastermint.exe` (added to PATH) |
+
 ### Quick CLI & MCP Examples
 
 ```powershell
