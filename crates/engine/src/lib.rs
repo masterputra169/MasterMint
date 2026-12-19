@@ -4161,7 +4161,9 @@ pub async fn check_github_release(
             release_url: None,
             release_notes: None,
             repo: None,
-            status_message: "Repo GitHub belum diatur. Isi format owner/repo di menu Pengaturan (RPC & Safety) setelah project di-push ke GitHub.".to_string(),
+            status_message:
+                "GitHub repository is not configured. Set owner/repo in Settings (RPC & Safety)."
+                    .to_string(),
         });
     };
 
@@ -4174,7 +4176,7 @@ pub async fn check_github_release(
             release_notes: None,
             repo: Some(raw.to_string()),
             status_message: format!(
-                "Format repo GitHub tidak valid: '{raw}'. Gunakan format owner/repo (contoh: username/MasterMint)."
+                "Invalid GitHub repository format: '{raw}'. Use owner/repo (example: masterputra169/MasterMint)."
             ),
         });
     };
@@ -4191,7 +4193,7 @@ pub async fn check_github_release(
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
-        .with_context(|| format!("gagal menghubungi GitHub API untuk {normalized}"))?;
+        .with_context(|| format!("failed to contact GitHub API for {normalized}"))?;
 
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(UpdateCheckResult {
@@ -4202,7 +4204,7 @@ pub async fn check_github_release(
             release_notes: None,
             repo: Some(normalized.clone()),
             status_message: format!(
-                "Belum ada GitHub Release yang dipublikasikan untuk {normalized} (atau repo masih privat / belum di-push)."
+                "No GitHub Release published yet for {normalized} (or repository is private)."
             ),
         });
     }
@@ -4211,7 +4213,7 @@ pub async fn check_github_release(
         let code = resp.status();
         let body = resp.text().await.unwrap_or_default();
         return Err(anyhow!(
-            "GitHub API mengembalikan HTTP {code}: {}",
+            "GitHub API returned HTTP {code}: {}",
             body.chars().take(160).collect::<String>()
         ));
     }
@@ -4235,11 +4237,11 @@ pub async fn check_github_release(
 
     let newer = is_newer_version(current_version, &tag);
     let msg = if tag.is_empty() {
-        format!("Release ditemukan di {normalized}, tetapi tag versi kosong.")
+        format!("Release found for {normalized}, but version tag is empty.")
     } else if newer {
-        format!("Update tersedia! Versi baru {tag} (saat ini v{current_version}).")
+        format!("Update available: {tag} (current: v{current_version}).")
     } else {
-        format!("Sudah versi terbaru (v{current_version}, rilis GitHub: {tag}).")
+        format!("Up to date (v{current_version}, latest GitHub release: {tag}).")
     };
 
     Ok(UpdateCheckResult {
@@ -4709,6 +4711,6 @@ mod tests {
         let res = check_github_release("0.1.0", None).await.unwrap();
         assert!(!res.update_available);
         assert!(res.repo.is_none());
-        assert!(res.status_message.contains("belum diatur"));
+        assert!(res.status_message.contains("not configured"));
     }
 }

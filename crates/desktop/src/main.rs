@@ -677,7 +677,7 @@ impl MasterMintApp {
             checking_update: false,
             simple_nft_input: String::new(),
             simple_quantity: "1".to_string(),
-            simple_status_msg: "Mulai dari Langkah 1: buka dompet Anda.".to_string(),
+            simple_status_msg: "Start with Step 1: unlock your wallet vault.".to_string(),
             simple_dry_run_ok: None,
             simple_last_tx_summary: None,
         };
@@ -744,11 +744,11 @@ impl MasterMintApp {
 
     fn build_simple_mint_config(&self) -> Result<(String, MintConfig), String> {
         let report = self.last_detection.as_ref().ok_or_else(|| {
-            "Belum ada NFT yang dicek. Tempel link atau alamat kontrak di Langkah 2 lalu klik Cek Otomatis.".to_string()
+            "No NFT analyzed yet. Paste a link or contract address in Step 2 and click Analyze."
+                .to_string()
         })?;
         let wallet = self.wallets.first().ok_or_else(|| {
-            "Belum ada dompet di Vault. Buka dompet atau buat dompet baru dulu di Langkah 1."
-                .to_string()
+            "No wallets in vault. Unlock or create a wallet in Step 1 first.".to_string()
         })?;
         let qty = self
             .simple_quantity
@@ -756,7 +756,7 @@ impl MasterMintApp {
             .parse::<u64>()
             .ok()
             .filter(|q| *q >= 1 && *q <= 100)
-            .ok_or_else(|| "Jumlah mint harus berupa angka antara 1 sampai 100.".to_string())?;
+            .ok_or_else(|| "Mint quantity must be a number between 1 and 100.".to_string())?;
         let chain_id = self.current_chain_id();
 
         let (label, contract, sig, unit_price_wei, args) = if let Some(target) = &report.mint_target
@@ -773,7 +773,7 @@ impl MasterMintApp {
                     .find(|a| a.name == "nftContract")
                     .and_then(|a| a.value.clone())
                     .or_else(|| report.selected_contract.clone())
-                    .ok_or_else(|| "Kontrak NFT SeaDrop tidak ditemukan.".to_string())?;
+                    .ok_or_else(|| "SeaDrop NFT contract not found.".to_string())?;
                 let fee_recipient = target
                     .arguments
                     .iter()
@@ -834,7 +834,7 @@ impl MasterMintApp {
             }
         } else if let Some(contract) = &report.selected_contract {
             let func = report.mint_function.as_ref().ok_or_else(|| {
-                "Kontrak ditemukan tetapi fungsi mint otomatis belum dikenali. Gunakan Mode Pro → Analyzer/Tasks.".to_string()
+                "Contract found, but no automatic mint function matched. Switch to Pro Mode → Analyzer / Tasks.".to_string()
             })?;
             let inputs = report
                 .abi
@@ -861,7 +861,7 @@ impl MasterMintApp {
                 args,
             )
         } else {
-            return Err("Kontrak NFT belum terdeteksi dari link tersebut.".to_string());
+            return Err("No NFT contract detected from that link.".to_string());
         };
 
         let unit_val = unit_price_wei.trim().parse::<u128>().unwrap_or(0);
@@ -1055,7 +1055,7 @@ impl MasterMintApp {
                 self.analyze_output = pretty;
                 self.simple_dry_run_ok = None;
                 self.simple_status_msg = format!(
-                    "NFT terdeteksi ({target_summary}). Lanjut ke Langkah 3 untuk Tes Simulasi gratis."
+                    "NFT detected ({target_summary}). Continue to Step 3 for a free simulation."
                 );
                 self.last_detection = Some(report);
                 self.push_log(format!(
@@ -1616,7 +1616,7 @@ impl MasterMintApp {
                     if fail_cnt == 0 && ok_cnt > 0 {
                         self.simple_dry_run_ok = Some(true);
                         self.simple_status_msg = format!(
-                            "Simulasi BERHASIL! Aman untuk di-mint (estimasi gas {:.2} gwei).",
+                            "Simulation passed. Ready to mint (estimated gas {:.2} gwei).",
                             report.gas_quote.max_fee_gwei
                         );
                     } else {
@@ -1626,10 +1626,10 @@ impl MasterMintApp {
                             .find_map(|o| o.error.as_deref())
                             .map(humanize_revert_reason)
                             .unwrap_or_else(|| {
-                                "Simulasi gagal atau tidak ada wallet siap.".to_string()
+                                "Simulation failed or no wallet is ready.".to_string()
                             });
                         self.simple_dry_run_ok = Some(false);
-                        self.simple_status_msg = format!("Simulasi GAGAL: {first_err}");
+                        self.simple_status_msg = format!("Simulation failed: {first_err}");
                     }
                 } else {
                     let first_hash = report.outcomes.iter().find_map(|o| o.tx_hash.clone());
@@ -1640,11 +1640,11 @@ impl MasterMintApp {
                         .map(humanize_revert_reason);
                     self.simple_last_tx_summary = Some(if fail_cnt == 0 && ok_cnt > 0 {
                         match first_hash {
-                            Some(h) => format!("BERHASIL di-mint! Tx: {h}"),
-                            None => format!("BERHASIL ({ok_cnt} transaksi terkirim)."),
+                            Some(h) => format!("Mint succeeded. Tx: {h}"),
+                            None => format!("Mint succeeded ({ok_cnt} transaction(s) sent)."),
                         }
                     } else {
-                        format!("Mint gagal: {}", first_err.unwrap_or_else(|| msg.clone()))
+                        format!("Mint failed: {}", first_err.unwrap_or_else(|| msg.clone()))
                     });
                     self.simple_status_msg = self.simple_last_tx_summary.clone().unwrap_or(msg);
                 }
@@ -3723,7 +3723,7 @@ impl MasterMintApp {
                 } else {
                     Some(self.github_repo_input.trim().to_string())
                 };
-                self.status_banner = "Memeriksa update terbaru di GitHub...".to_string();
+                self.status_banner = "Checking GitHub for the latest release...".to_string();
                 Task::perform(
                     async move {
                         engine
@@ -3745,7 +3745,7 @@ impl MasterMintApp {
                     ToastLevel::Success
                 };
                 self.status_banner = res.status_message.clone();
-                self.push_toast(level, "Cek Update GitHub", res.status_message.clone());
+                self.push_toast(level, "GitHub Update Check", res.status_message.clone());
                 self.push_log(format!("Update check: {}", res.status_message));
                 self.update_status = Some(res);
                 Task::none()
@@ -3753,9 +3753,9 @@ impl MasterMintApp {
             Message::GithubUpdateLoaded(Err(err)) => {
                 self.checking_update = false;
                 self.busy_ops = self.busy_ops.saturating_sub(1);
-                let msg = format!("Gagal cek update GitHub: {err}");
+                let msg = format!("GitHub update check failed: {err}");
                 self.status_banner = msg.clone();
-                self.push_toast(ToastLevel::Error, "Cek Update Gagal", err);
+                self.push_toast(ToastLevel::Error, "Update Check Failed", err);
                 self.push_log(format!("ERROR: {msg}"));
                 Task::none()
             }
@@ -3764,7 +3764,7 @@ impl MasterMintApp {
                 let _ = std::process::Command::new("cmd")
                     .args(["/C", "start", "", &url])
                     .spawn();
-                self.status_banner = format!("Membuka {url}");
+                self.status_banner = format!("Opening {url}");
                 Task::none()
             }
             Message::SimpleNftInputChanged(v) => {
@@ -3789,19 +3789,19 @@ impl MasterMintApp {
                 self.analyze_input = self.simple_nft_input.trim().to_string();
                 if self.analyze_input.is_empty() {
                     self.simple_status_msg =
-                        "Tempel link OpenSea/Zora/Manifold atau alamat kontrak 0x... dulu."
+                        "Paste an OpenSea, Zora, Manifold, Highlight, or Magic Eden URL, or a 0x contract address first."
                             .to_string();
                     self.push_toast(
                         ToastLevel::Warning,
-                        "Link Kosong",
-                        "Masukkan link NFT atau alamat kontrak terlebih dahulu.",
+                        "Empty Link",
+                        "Enter an NFT drop link or contract address first.",
                     );
                     return Task::none();
                 }
                 self.simple_dry_run_ok = None;
                 self.simple_last_tx_summary = None;
                 self.simple_status_msg =
-                    "Menganalisis kontrak NFT dan mengecek keamanannya...".to_string();
+                    "Analyzing NFT contract and checking security...".to_string();
                 Task::done(Message::RunAnalyze)
             }
             Message::SimpleRunMint { live } => {
@@ -3810,23 +3810,23 @@ impl MasterMintApp {
                 };
                 if !self.vault_unlocked {
                     self.simple_status_msg =
-                        "Dompet masih terkunci. Masukkan password dan klik Buka Dompet di Langkah 1."
+                        "Vault is locked. Enter your password and click Unlock Vault in Step 1."
                             .to_string();
                     self.push_toast(
                         ToastLevel::Warning,
-                        "Vault Terkunci",
-                        "Buka dompet Anda dulu di Langkah 1.",
+                        "Vault Locked",
+                        "Unlock your wallet vault in Step 1 first.",
                     );
                     return Task::none();
                 }
                 if live && !self.settings.safety.allow_live_execution {
                     self.simple_status_msg =
-                        "Mode Live belum diaktifkan. Klik 'Aktifkan Live' atau buka Pro → RPC & Safety."
+                        "Live mode is disabled. Enable 'Allow LIVE' in Pro Mode → RPC & Safety before broadcasting."
                             .to_string();
                     self.push_toast(
                         ToastLevel::Warning,
-                        "Dry-Run Safe Aktif",
-                        "Aktifkan 'Allow LIVE broadcast' di RPC & Safety sebelum mint sungguhan.",
+                        "Dry-Run Safe Active",
+                        "Enable 'Allow LIVE broadcast' in RPC & Safety before minting live.",
                     );
                     return Task::none();
                 }
@@ -3834,15 +3834,15 @@ impl MasterMintApp {
                     Ok(v) => v,
                     Err(e) => {
                         self.simple_status_msg = e.clone();
-                        self.push_toast(ToastLevel::Warning, "Belum Siap Mint", e);
+                        self.push_toast(ToastLevel::Warning, "Not Ready to Mint", e);
                         return Task::none();
                     }
                 };
                 self.busy_ops += 1;
                 self.simple_status_msg = if live {
-                    "Menyiapkan transaksi LIVE on-chain...".to_string()
+                    "Preparing LIVE on-chain transaction...".to_string()
                 } else {
-                    "Menjalankan Tes Simulasi gratis (tanpa gas)...".to_string()
+                    "Running free dry-run simulation (no gas spent)...".to_string()
                 };
                 Task::perform(
                     async move {
@@ -3863,8 +3863,8 @@ impl MasterMintApp {
             }
             Message::SimpleTargetReady(Err(err)) => {
                 self.busy_ops = self.busy_ops.saturating_sub(1);
-                self.simple_status_msg = format!("Gagal menyiapkan task: {err}");
-                self.push_toast(ToastLevel::Error, "Gagal Menyiapkan Mint", err);
+                self.simple_status_msg = format!("Failed to prepare mint task: {err}");
+                self.push_toast(ToastLevel::Error, "Mint Setup Failed", err);
                 Task::none()
             }
 
@@ -4016,9 +4016,9 @@ impl MasterMintApp {
                     .height(Length::Fixed(6.0))
                     .style(dot_style(vault_dot)),
                 text(if self.vault_unlocked {
-                    "Vault terbuka"
+                    "Vault unlocked"
                 } else {
-                    "Vault terkunci"
+                    "Vault locked"
                 })
                 .size(11)
                 .color(TEXT_MUTED)
@@ -4056,7 +4056,7 @@ impl MasterMintApp {
 
     fn view_mode_controls(&self) -> Element<'_, Message> {
         let simple_btn = button(
-            text("Simpel")
+            text("Simple")
                 .size(12)
                 .wrapping(iced::widget::text::Wrapping::None),
         )
@@ -4080,7 +4080,7 @@ impl MasterMintApp {
                 } else {
                     TEXT_SECONDARY
                 }),
-                text("Panduan")
+                text("Guide")
                     .size(12)
                     .wrapping(iced::widget::text::Wrapping::None),
             ]
@@ -4093,9 +4093,9 @@ impl MasterMintApp {
 
         let update_label = match &self.update_status {
             Some(u) if u.update_available => {
-                format!("Update {}", u.latest_version.as_deref().unwrap_or("baru"))
+                format!("Update {}", u.latest_version.as_deref().unwrap_or("new"))
             }
-            _ if self.checking_update => "Cek...".to_string(),
+            _ if self.checking_update => "Checking...".to_string(),
             _ => format!("v{}", env!("CARGO_PKG_VERSION")),
         };
         let update_color = match &self.update_status {
@@ -4118,7 +4118,7 @@ impl MasterMintApp {
             .style(ghost_button_style)
             .on_press(Message::CheckGithubUpdate),
             container(
-                text("Cek versi terbaru di GitHub Releases")
+                text("Check latest release on GitHub")
                     .size(11)
                     .color(TEXT_PRIMARY),
             )
@@ -4148,9 +4148,9 @@ impl MasterMintApp {
                     .color(TEXT_PRIMARY)
                     .wrapping(iced::widget::text::Wrapping::None),
                 text(if is_guide {
-                    "Panduan & tutorial pemula"
+                    "Beginner guide & glossary"
                 } else {
-                    "Mode simpel · 4 langkah"
+                    "Simple mode · 4 steps"
                 })
                 .size(11)
                 .color(TEXT_MUTED)
@@ -4214,18 +4214,16 @@ impl MasterMintApp {
             .gas_quote
             .as_ref()
             .map(|q| format!("{:.2} gwei", q.max_fee_gwei))
-            .unwrap_or_else(|| "belum dicek".to_string());
+            .unwrap_or_else(|| "not checked".to_string());
 
         let header_strip = container(
             row![
                 column![
                     row![
-                        text("Siap Mint NFT Tanpa Ribet")
-                            .size(20)
-                            .color(TEXT_PRIMARY),
+                        text("Guided NFT Mint").size(20).color(TEXT_PRIMARY),
                         container(
                             text(if is_testnet {
-                                "TESTNET AMAN"
+                                "SAFE TESTNET"
                             } else {
                                 "MAINNET"
                             })
@@ -4238,7 +4236,7 @@ impl MasterMintApp {
                     .spacing(10)
                     .align_y(Alignment::Center),
                     text(format!(
-                        "Jaringan: {chain_name} ({symbol}) · Gas: {gas_str} · {}",
+                        "Network: {chain_name} ({symbol}) · Gas: {gas_str} · {}",
                         self.simple_status_msg
                     ))
                     .size(12)
@@ -4249,7 +4247,7 @@ impl MasterMintApp {
                 button(
                     row![
                         lucide::sliders_horizontal().size(13).color(TEXT_PRIMARY),
-                        text("Pengaturan").size(12),
+                        text("Settings").size(12),
                     ]
                     .spacing(5)
                     .align_y(Alignment::Center),
@@ -4268,13 +4266,11 @@ impl MasterMintApp {
         // STEP 1: Wallet
         let step1_body: Element<'_, Message> = if !self.vault_unlocked {
             column![
-                text(
-                    "Masukkan password Vault Anda untuk membuka dompet (atau membuat Vault baru)."
-                )
-                .size(13)
-                .color(TEXT_SECONDARY),
+                text("Enter your vault password to unlock your wallet (or create a new encrypted vault).")
+                    .size(13)
+                    .color(TEXT_SECONDARY),
                 row![
-                    text_input("Password Vault...", &self.vault_password)
+                    text_input("Vault password...", &self.vault_password)
                         .secure(true)
                         .style(input_style)
                         .padding(10)
@@ -4285,7 +4281,7 @@ impl MasterMintApp {
                             lucide::lock_open()
                                 .size(14)
                                 .color(Color::from_rgb(0.02, 0.08, 0.06)),
-                            text("Buka Dompet").size(13),
+                            text("Unlock Vault").size(13),
                         ]
                         .spacing(6)
                         .align_y(Alignment::Center),
@@ -4302,7 +4298,7 @@ impl MasterMintApp {
         } else if let Some(w) = first_wallet {
             let bal_text = first_balance
                 .map(|b| format!("{} {symbol}", b.balance_eth))
-                .unwrap_or_else(|| "Klik 'Cek Saldo'".to_string());
+                .unwrap_or_else(|| "Click 'Check Balance'".to_string());
             let low_balance = first_balance
                 .map(|b| b.balance_eth.trim().parse::<f64>().unwrap_or(0.0) <= 0.0)
                 .unwrap_or(false);
@@ -4310,7 +4306,7 @@ impl MasterMintApp {
             let mut col = column![
                 row![
                     column![
-                        text(format!("Dompet Aktif: {}", w.label))
+                        text(format!("Active Wallet: {}", w.label))
                             .size(14)
                             .color(TEXT_PRIMARY),
                         text(&w.address).size(12).color(TEXT_MUTED),
@@ -4331,7 +4327,7 @@ impl MasterMintApp {
                     button(
                         row![
                             lucide::refresh_cw().size(13).color(TEXT_PRIMARY),
-                            text("Cek Saldo").size(12),
+                            text("Check Balance").size(12),
                         ]
                         .spacing(5)
                         .align_y(Alignment::Center),
@@ -4351,7 +4347,7 @@ impl MasterMintApp {
                         row![
                             lucide::triangle_alert().size(14).color(SEMANTIC_AMBER),
                             text(format!(
-                                "Saldo dompet masih 0 {symbol}. Isi saldo dulu (atau klik tombol Panduan untuk link faucet testnet gratis)."
+                                "Balance is 0 {symbol}. Fund this wallet first (or open Guide for free testnet faucet links)."
                             ))
                             .size(12)
                             .color(SEMANTIC_AMBER),
@@ -4367,7 +4363,7 @@ impl MasterMintApp {
             col.into()
         } else {
             column![
-                text("Vault sudah terbuka, tapi belum ada dompet di dalamnya. Klik tombol di bawah untuk membuat 1 dompet baru.")
+                text("Vault is unlocked, but no wallets exist yet. Click below to generate your first wallet.")
                     .size(13)
                     .color(TEXT_SECONDARY),
                 button(
@@ -4375,7 +4371,7 @@ impl MasterMintApp {
                         lucide::sparkles()
                             .size(14)
                             .color(Color::from_rgb(0.02, 0.08, 0.06)),
-                        text("Buat Dompet Baru").size(13),
+                        text("Create New Wallet").size(13),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
@@ -4391,11 +4387,11 @@ impl MasterMintApp {
         let mut step1_card = column![
             step_header(
                 "1",
-                "Siapkan Dompet",
+                "Prepare Wallet",
                 if self.vault_unlocked && !self.wallets.is_empty() {
-                    ("SIAP", ACCENT_MINT_BRIGHT)
+                    ("READY", ACCENT_MINT_BRIGHT)
                 } else {
-                    ("PERLU DIBUKA", SEMANTIC_AMBER)
+                    ("ACTION NEEDED", SEMANTIC_AMBER)
                 },
             ),
             step1_body,
@@ -4403,43 +4399,44 @@ impl MasterMintApp {
         .spacing(12);
 
         if let Some(mnemonic) = &self.last_generated_mnemonic {
-            step1_card = step1_card.push(
-                container(
-                    column![
-                        text("PENTING — Catat 12 kata pemulihan ini di tempat aman (hanya tampil sekali):")
+            step1_card =
+                step1_card.push(
+                    container(
+                        column![
+                        text("IMPORTANT — Write down these 12 recovery words offline (shown once):")
                             .size(12)
                             .color(SEMANTIC_AMBER),
                         text(mnemonic).size(13).color(TEXT_PRIMARY),
-                        button("Sudah Saya Catat — Sembunyikan")
+                        button("I Have Backed Up — Hide")
                             .padding([6, 12])
                             .style(secondary_button_style)
                             .on_press(Message::ClearMnemonic),
                     ]
-                    .spacing(6),
-                )
-                .padding(12)
-                .width(Length::Fill)
-                .style(alert_card_style(SEMANTIC_AMBER)),
-            );
+                        .spacing(6),
+                    )
+                    .padding(12)
+                    .width(Length::Fill)
+                    .style(alert_card_style(SEMANTIC_AMBER)),
+                );
         }
 
         // STEP 2: Paste Link / Contract
         let mut step2_col = column![
             step_header(
                 "2",
-                "Tempel Link / Alamat NFT",
+                "Paste NFT Link or Contract",
                 if self.last_detection.is_some() {
-                    ("TERDETEKSI", ACCENT_MINT_BRIGHT)
+                    ("DETECTED", ACCENT_MINT_BRIGHT)
                 } else {
-                    ("MENUNGGU LINK", TEXT_MUTED)
+                    ("WAITING FOR LINK", TEXT_MUTED)
                 },
             ),
-            text("Tempel link OpenSea, Zora, Manifold, Highlight, Magic Eden, atau alamat kontrak 0x...")
+            text("Paste an OpenSea, Zora, Manifold, Highlight, or Magic Eden URL, or a 0x contract address")
                 .size(13)
                 .color(TEXT_SECONDARY),
             row![
                 text_input(
-                    "https://opensea.io/collection/... atau 0x...",
+                    "https://opensea.io/collection/... or 0x...",
                     &self.simple_nft_input
                 )
                 .style(input_style)
@@ -4451,7 +4448,7 @@ impl MasterMintApp {
                         lucide::search()
                             .size(14)
                             .color(Color::from_rgb(0.02, 0.08, 0.06)),
-                        text("Cek Otomatis").size(13),
+                        text("Auto Detect").size(13),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
@@ -4470,12 +4467,12 @@ impl MasterMintApp {
                 .mint_target
                 .as_ref()
                 .map(|t| t.platform.as_str())
-                .unwrap_or("Kontrak Langsung");
+                .unwrap_or("Direct Contract");
             let contract = report
                 .selected_contract
                 .as_deref()
                 .or_else(|| report.mint_target.as_ref().map(|t| t.contract.as_str()))
-                .unwrap_or("Tidak ditemukan");
+                .unwrap_or("Not found");
             let price_label = format_price_label(
                 report
                     .mint_target
@@ -4485,19 +4482,19 @@ impl MasterMintApp {
                 symbol,
             );
             let (sale_label, sale_color) = match report.sale_state.as_ref().and_then(|s| s.active) {
-                Some(true) => ("LIVE / BISA MINT", ACCENT_MINT_BRIGHT),
-                Some(false) => ("BELUM BUKA / TUTUP", SEMANTIC_AMBER),
-                None => ("CEK LEWAT SIMULASI", SEMANTIC_BLUE),
+                Some(true) => ("LIVE / MINTABLE", ACCENT_MINT_BRIGHT),
+                Some(false) => ("NOT OPEN / CLOSED", SEMANTIC_AMBER),
+                None => ("VERIFY VIA SIMULATION", SEMANTIC_BLUE),
             };
             let (sec_label, sec_color) = match &report.security {
                 Some(s) => security_label_and_color(&s.verdict, s.risk_score),
-                None => ("BELUM ADA SKOR", TEXT_MUTED),
+                None => ("UNSCORED", TEXT_MUTED),
             };
             let max_limit = report
                 .max_per_tx
                 .or_else(|| report.sale_state.as_ref().and_then(|s| s.max_per_wallet))
                 .map(|n| format!("{n} NFT"))
-                .unwrap_or_else(|| "Tidak dibatasi / tidak tertera".to_string());
+                .unwrap_or_else(|| "Unlimited / unspecified".to_string());
 
             let mut summary_col = column![
                 row![
@@ -4513,15 +4510,15 @@ impl MasterMintApp {
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
-                text(format!("Kontrak: {contract}"))
+                text(format!("Contract: {contract}"))
                     .size(12)
                     .color(TEXT_SECONDARY),
                 row![
-                    text(format!("Harga: {price_label}"))
+                    text(format!("Price: {price_label}"))
                         .size(13)
                         .color(TEXT_PRIMARY),
                     text("·").size(13).color(TEXT_MUTED),
-                    text(format!("Batas: {max_limit}"))
+                    text(format!("Limit: {max_limit}"))
                         .size(13)
                         .color(TEXT_SECONDARY),
                 ]
@@ -4537,7 +4534,7 @@ impl MasterMintApp {
                     .map(|st| format!("{} ({})", st.name, st.status))
                     .collect();
                 summary_col = summary_col.push(
-                    text(format!("Fase mint: {}", stage_names.join(" · ")))
+                    text(format!("Mint stages: {}", stage_names.join(" · ")))
                         .size(12)
                         .color(TEXT_MUTED),
                 );
@@ -4545,7 +4542,7 @@ impl MasterMintApp {
 
             if let Some(first_warn) = report.warnings.first() {
                 summary_col = summary_col.push(
-                    text(format!("Catatan: {first_warn}"))
+                    text(format!("Note: {first_warn}"))
                         .size(12)
                         .color(SEMANTIC_AMBER),
                 );
@@ -4561,17 +4558,17 @@ impl MasterMintApp {
 
         // STEP 3: Quantity & Dry-Run
         let sim_badge = match self.simple_dry_run_ok {
-            Some(true) => ("SIMULASI AMAN", ACCENT_MINT_BRIGHT),
-            Some(false) => ("SIMULASI GAGAL", SEMANTIC_RED),
-            None => ("WAJIB DICOBA", SEMANTIC_BLUE),
+            Some(true) => ("SIMULATION PASSED", ACCENT_MINT_BRIGHT),
+            Some(false) => ("SIMULATION FAILED", SEMANTIC_RED),
+            None => ("RECOMMENDED FIRST", SEMANTIC_BLUE),
         };
         let mut step3_col = column![
-            step_header("3", "Atur Jumlah & Tes Dulu (Gratis)", sim_badge),
-            text("Tes Simulasi mengecek apakah transaksi bakal berhasil TANPA memotong gas atau saldo Anda.")
+            step_header("3", "Choose Quantity & Dry-Run (Free)", sim_badge),
+            text("Dry-Run simulates the transaction to confirm it will succeed WITHOUT spending gas or funds.")
                 .size(13)
                 .color(TEXT_SECONDARY),
             row![
-                text("Jumlah Mint").size(13).color(TEXT_PRIMARY),
+                text("Quantity").size(13).color(TEXT_PRIMARY),
                 button("-")
                     .padding([7, 12])
                     .style(secondary_button_style)
@@ -4589,7 +4586,7 @@ impl MasterMintApp {
                 button(
                     row![
                         lucide::flask_conical().size(14).color(TEXT_PRIMARY),
-                        text("Tes Simulasi (Gratis)").size(13),
+                        text("Run Simulation (Free)").size(13),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
@@ -4629,17 +4626,17 @@ impl MasterMintApp {
         let mut step4_col = column![
             step_header(
                 "4",
-                "Mint NFT Sekarang",
+                "Mint NFT",
                 if live_enabled {
-                    ("MODE LIVE AKTIF", SEMANTIC_RED)
+                    ("LIVE MODE ON", SEMANTIC_RED)
                 } else {
-                    ("DRY-RUN AMAN", SEMANTIC_BLUE)
+                    ("DRY-RUN SAFE", SEMANTIC_BLUE)
                 },
             ),
             text(if live_enabled {
-                "Mode Live aktif. Pastikan Langkah 3 (Tes Simulasi) sudah berhasil sebelum menekan Mint Sekarang."
+                "Live mode is enabled. Make sure Step 3 (Dry-Run Simulation) succeeded before clicking Mint Now."
             } else {
-                "Saat ini Mode Live masih OFF agar aman. Jika sudah siap mint sungguhan, aktifkan 'Allow LIVE' di Pro → RPC & Safety."
+                "Live mode is currently OFF for safety. Enable 'Allow LIVE' in Pro Mode → RPC & Safety when ready."
             })
             .size(13)
             .color(TEXT_SECONDARY),
@@ -4653,7 +4650,7 @@ impl MasterMintApp {
                             } else {
                                 TEXT_MUTED
                             }),
-                        text("Mint Sekarang (Live)").size(14),
+                        text("Mint Now (Live)").size(14),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
@@ -4668,7 +4665,7 @@ impl MasterMintApp {
                 button(
                     row![
                         lucide::sliders_horizontal().size(13).color(TEXT_PRIMARY),
-                        text("Buka Mode Pro").size(12),
+                        text("Open Pro Mode").size(12),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
@@ -4697,7 +4694,7 @@ impl MasterMintApp {
                     button(
                         row![
                             lucide::external_link().size(12).color(TEXT_PRIMARY),
-                            text("Buka di Explorer").size(12),
+                            text("Open in Explorer").size(12),
                         ]
                         .spacing(5)
                         .align_y(Alignment::Center),
@@ -4747,10 +4744,10 @@ impl MasterMintApp {
     fn view_guide(&self) -> Element<'_, Message> {
         let header = row![
             column![
-                text("Panduan & Tutorial MasterMint")
+                text("MasterMint Guide & Tutorial")
                     .size(22)
                     .color(TEXT_PRIMARY),
-                text("Cocok untuk pemula — pelajari alur aman mint NFT, testnet gratis, Mode Pro, dan glosarium.")
+                text("Beginner-friendly walkthrough covering safe minting, free testnets, Pro Mode, CLI/MCP, and glossary.")
                     .size(13)
                     .color(TEXT_SECONDARY),
             ]
@@ -4759,7 +4756,7 @@ impl MasterMintApp {
             button(
                 row![
                     lucide::arrow_right().size(14).color(Color::from_rgb(0.02, 0.08, 0.06)),
-                    text("Kembali ke Aplikasi").size(13),
+                    text("Back to App").size(13),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -4771,28 +4768,28 @@ impl MasterMintApp {
         .align_y(Alignment::Center);
 
         let quickstart = guide_section(
-            "1. Panduan Cepat 4 Langkah (Mode Simpel)",
+            "1. Quick Start — 4 Steps (Simple Mode)",
             &[
-                "Buka atau buat dompet baru di Langkah 1. Jika baru pertama kali, catat 12 kata pemulihan (mnemonic) di kertas — jangan pernah dibagikan ke siapa pun.",
-                "Tempel link OpenSea, Zora, Manifold, Highlight, Magic Eden, atau alamat kontrak 0x... di Langkah 2 lalu klik 'Cek Otomatis'.",
-                "Pastikan badge Keamanan menunjukkan AMAN dan harga sesuai. Lalu atur jumlah di Langkah 3 dan klik 'Tes Simulasi (Gratis)' — ini menguji transaksi tanpa membayar gas.",
-                "Jika simulasi hijau (BERHASIL), baru aktifkan Live Mode (di Pro → RPC & Safety) dan klik 'Mint Sekarang (Live)' di Langkah 4.",
+                "Unlock or create a new wallet in Step 1. Write down the 12-word recovery phrase offline and never share it with anyone.",
+                "Paste an OpenSea, Zora, Manifold, Highlight, or Magic Eden link (or 0x contract address) in Step 2 and click Auto Detect.",
+                "Check that the security badge reads SAFE and verify the mint price. Set quantity in Step 3 and click Run Simulation (Free) to test without paying gas.",
+                "Once the simulation passes, enable Live Mode in Pro Mode → RPC & Safety and click Mint Now (Live) in Step 4.",
             ],
         );
 
         let testnet = container(
             column![
-                text("2. Cara Latihan Gratis di Testnet")
+                text("2. Practice for Free on Testnets")
                     .size(16)
                     .color(TEXT_PRIMARY),
-                text("Sebelum memakai uang asli di Mainnet, coba dulu di Base Sepolia atau Ethereum Sepolia. Saldo testnet gratis dan tidak bernilai uang.")
+                text("Before using real funds on Mainnet, test on Base Sepolia or Ethereum Sepolia. Testnet ETH is free and has no monetary value.")
                     .size(13)
                     .color(TEXT_SECONDARY),
                 row![
                     button(
                         row![
                             lucide::external_link().size(12).color(TEXT_PRIMARY),
-                            text("Faucet Base Sepolia (Alchemy)").size(12),
+                            text("Base Sepolia Faucet (Alchemy)").size(12),
                         ]
                         .spacing(6)
                         .align_y(Alignment::Center),
@@ -4805,7 +4802,7 @@ impl MasterMintApp {
                     button(
                         row![
                             lucide::external_link().size(12).color(TEXT_PRIMARY),
-                            text("Faucet Ethereum Sepolia (Google)").size(12),
+                            text("Ethereum Sepolia Faucet (Google)").size(12),
                         ]
                         .spacing(6)
                         .align_y(Alignment::Center),
@@ -4825,45 +4822,45 @@ impl MasterMintApp {
         .style(card_style);
 
         let safety = guide_section(
-            "3. Arti Label Keamanan & Dry-Run vs Live",
+            "3. Security Badges & Dry-Run vs Live",
             &[
-                "AMAN (Skor 0–24): Tidak ditemukan tanda berbahaya pada kontrak. Tetap cek kembali link sumber resminya.",
-                "HATI-HATI (Skor 25–49): Ada hal yang perlu diperhatikan (misal kontrak proxy atau ABI belum terverifikasi).",
-                "BAHAYA / RISIKO TINGGI (Skor 50+): Ada pola berisiko seperti tx.origin check, transfer lock, atau selfdestruct — hindari!",
-                "Dry-Run: Hanya simulasi via eth_call, 100% gratis dan tidak mengirim transaksi ke blockchain.",
-                "Live: Mengirim transaksi sungguhan, memakai saldo gas & harga mint asli.",
+                "SAFE (Score 0–24): No suspicious patterns detected. Always verify you are using the official drop link.",
+                "CAUTION (Score 25–49): Worth reviewing manually (for example, proxy contract or unverified ABI).",
+                "HIGH RISK / CRITICAL (Score 50+): Risky patterns such as tx.origin checks, transfer locks, or selfdestruct opcodes — avoid minting.",
+                "Dry-Run: Local/RPC eth_call simulation. 100% free and never broadcasts a transaction.",
+                "Live: Broadcasts a real signed transaction using gas and mint payment.",
             ],
         );
 
         let pro_mode = guide_section(
-            "4. Kapan Harus Pindah ke Mode Pro?",
+            "4. When to Switch to Pro Mode",
             &[
-                "Multi-Wallet: Ingin mint dengan banyak dompet sekaligus atau bagi saldo (Disperse/Sweep).",
-                "Sniper & Backrun: Menunggu blok tertentu, waktu pembukaan, atau transaksi deployer di mempool (Artemis).",
-                "Solana & BTC: Mint Candy Machine (Jito) atau Bitcoin Ordinals / BRC-20 / Runes.",
-                "Post-Mint & Flip: Auto-list ke OpenSea (Seaport 1.6), cek Floor/Rarity, atau konsolidasi NFT ke 1 dompet.",
-                "Telegram Remote Bot: Mengontrol bot langsung dari HP via Telegram.",
+                "Multi-Wallet: Mint across multiple wallets at once or disperse/sweep balances.",
+                "Sniper & Backrun: Trigger on block numbers, timestamps, or deployer mempool transactions (Artemis).",
+                "Solana & BTC: Mint Candy Machine v3 drops (Jito) or Bitcoin Ordinals / BRC-20 / Runes.",
+                "Post-Mint & Flip: Auto-list on OpenSea (Seaport 1.6), check floor/rarity, or consolidate NFTs to one wallet.",
+                "Telegram Remote Bot: Monitor and control MasterMint remotely from Telegram.",
             ],
         );
 
         let cli = guide_section(
-            "5. Panduan Singkat CLI & AI Agent (MCP)",
+            "5. CLI & AI Agent (MCP) Quick Reference",
             &[
-                "CLI berada di file mastermint.exe (terpisah dari mastermint-app.exe agar ringan untuk otomatisasi AI Agent).",
-                "Contoh cek saldo & gas: mastermint.exe --json gas quote --chain base-sepolia",
-                "Catatan format argumen JSON (CallArg): gunakan \"type\":\"uint\" (bukan \"uint256\"), contoh: [{\"type\":\"uint\",\"value\":\"1\"}]",
-                "Untuk menghubungkan AI Agent (MCP): jalankan mastermint.exe mcp serve (tersedia 30 tool MCP via stdio JSON-RPC).",
+                "The CLI binary is mastermint.exe (kept lightweight and separate from mastermint-app.exe for automation).",
+                "Example gas check: mastermint.exe --json gas quote --chain base-sepolia",
+                "CallArg JSON format note: use \"type\":\"uint\" (not \"uint256\"), e.g. [{\"type\":\"uint\",\"value\":\"1\"}].",
+                "To connect an AI agent via MCP: run mastermint.exe mcp serve (30 tools exposed over stdio JSON-RPC).",
             ],
         );
 
         let glossary = guide_section(
-            "6. Glosarium Pemula",
+            "6. Beginner Glossary",
             &[
-                "Gas & Gwei: Biaya jaringan blockchain agar transaksi diproses. Gwei adalah satuan harga gas (semakin tinggi biasanya semakin cepat).",
-                "SeaDrop: Smart contract resmi OpenSea yang paling umum dipakai untuk drop NFT.",
-                "Allowlist / Whitelist (Merkle Proof): Daftar dompet khusus yang diizinkan mint lebih awal sebelum publik.",
-                "Flashbots / Private RPC: Jalur kirim transaksi privat agar tidak mudah di-frontrun atau kena sandwich attack.",
-                "Revert: Transaksi ditolak smart contract (misal karena sudah Sold Out, belum dibuka, atau saldo kurang). Dengan Dry-Run, revert ketahuan gratis!",
+                "Gas & Gwei: Network fees required to process a transaction. Higher gwei generally means faster confirmation.",
+                "SeaDrop: OpenSea's official smart contract used by most NFT drops.",
+                "Allowlist / Merkle Proof: A list of approved wallets allowed to mint before the public stage.",
+                "Flashbots / Private RPC: Private transaction routing that protects against front-running and sandwich attacks.",
+                "Revert: A transaction rejected by the smart contract (e.g. sold out, inactive stage, or insufficient balance). Dry-Run catches reverts for free.",
             ],
         );
 
@@ -5032,7 +5029,7 @@ impl MasterMintApp {
             .style(secondary_button_style)
             .on_press(Message::RefreshGas),
             container(
-                text("Klik untuk refresh estimasi gas")
+                text("Click to refresh gas estimate")
                     .size(11)
                     .color(TEXT_PRIMARY),
             )
@@ -5046,7 +5043,7 @@ impl MasterMintApp {
                 .padding([6, 8])
                 .style(ghost_button_style)
                 .on_press(Message::RefreshAll),
-            container(text("Refresh semua data").size(11).color(TEXT_PRIMARY))
+            container(text("Refresh all data").size(11).color(TEXT_PRIMARY))
                 .padding([5, 9])
                 .style(tooltip_style),
             tooltip::Position::Bottom,
@@ -8165,7 +8162,7 @@ impl MasterMintApp {
                 row![
                     lucide::refresh_cw().size(16).color(ACCENT_MINT_BRIGHT),
                     text(format!(
-                        "Panduan, Mode Tampilan & Update GitHub (Versi Saat Ini: v{})",
+                        "Guide, UI Mode & GitHub Updates (Current: v{})",
                         env!("CARGO_PKG_VERSION")
                     ))
                     .size(16)
@@ -8174,7 +8171,7 @@ impl MasterMintApp {
                     button(
                         row![
                             lucide::file_check().size(13).color(TEXT_PRIMARY),
-                            text("Buka Panduan & Tutorial").size(12),
+                            text("Open Guide & Tutorial").size(12),
                         ]
                         .spacing(5)
                         .align_y(Alignment::Center),
@@ -8185,11 +8182,11 @@ impl MasterMintApp {
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
-                text("Mode Simpel cocok untuk pemula (4 langkah tanpa sidebar). Mode Pro menampilkan semua 8 tab lanjutan.")
+                text("Simple Mode is designed for beginners (4-step wizard). Pro Mode unlocks all 8 advanced tabs.")
                     .size(12)
                     .color(TEXT_MUTED),
                 toggler(self.simple_mode)
-                    .label("Gunakan Mode Simpel (Direkomendasikan untuk Pemula)")
+                    .label("Use Simple Mode (Recommended for Beginners)")
                     .style(mint_toggler_style(false))
                     .on_toggle(Message::ToggleSimpleMode),
                 row![
@@ -8209,9 +8206,9 @@ impl MasterMintApp {
                         row![
                             lucide::refresh_cw().size(13).color(Color::from_rgb(0.02, 0.08, 0.06)),
                             text(if self.checking_update {
-                                "Memeriksa..."
+                                "Checking..."
                             } else {
-                                "Cek Update GitHub"
+                                "Check GitHub Updates"
                             })
                             .size(12),
                         ]
@@ -8224,7 +8221,7 @@ impl MasterMintApp {
                     button(
                         row![
                             lucide::save().size(13).color(TEXT_PRIMARY),
-                            text("Simpan").size(12),
+                            text("Save").size(12),
                         ]
                         .spacing(5)
                         .align_y(Alignment::Center),
@@ -8258,7 +8255,7 @@ impl MasterMintApp {
                         button(
                             row![
                                 lucide::external_link().size(12).color(TEXT_PRIMARY),
-                                text("Buka GitHub Releases").size(11),
+                                text("Open GitHub Releases").size(11),
                             ]
                             .spacing(4)
                             .align_y(Alignment::Center),
@@ -8282,7 +8279,7 @@ impl MasterMintApp {
                 );
             } else {
                 ucol = ucol.push(
-                    text("Catatan: Jika project belum di-push ke GitHub, isi owner/repo setelah repository dan GitHub Release pertama dibuat.")
+                    text("Checks the latest published release from GitHub Releases (default: masterputra169/MasterMint).")
                         .size(11)
                         .color(TEXT_MUTED),
                 );
@@ -8541,21 +8538,21 @@ fn short_addr(addr: &str) -> String {
 
 fn format_price_label(wei_opt: Option<&str>, symbol: &str) -> String {
     match wei_opt.and_then(|s| s.trim().parse::<u128>().ok()) {
-        Some(0) => format!("GRATIS (0 {symbol})"),
+        Some(0) => format!("FREE (0 {symbol})"),
         Some(w) => format!("{} {symbol}", format_eth(w)),
-        None => "Belum terdeteksi (cek simulasi)".to_string(),
+        None => "Unknown (verify via simulation)".to_string(),
     }
 }
 
 fn security_label_and_color(verdict: &str, score: u8) -> (&'static str, Color) {
     match verdict.to_ascii_uppercase().as_str() {
-        "SAFE" => ("AMAN (Skor rendah)", ACCENT_MINT_BRIGHT),
-        "CAUTION" => ("HATI-HATI", SEMANTIC_AMBER),
-        "HIGH_RISK" => ("RISIKO TINGGI", SEMANTIC_RED),
-        "CRITICAL" => ("BAHAYA / KRITIS", SEMANTIC_RED),
-        _ if score >= 50 => ("RISIKO TINGGI", SEMANTIC_RED),
-        _ if score >= 25 => ("HATI-HATI", SEMANTIC_AMBER),
-        _ => ("AMAN", ACCENT_MINT_BRIGHT),
+        "SAFE" => ("SAFE (Low risk)", ACCENT_MINT_BRIGHT),
+        "CAUTION" => ("CAUTION", SEMANTIC_AMBER),
+        "HIGH_RISK" => ("HIGH RISK", SEMANTIC_RED),
+        "CRITICAL" => ("CRITICAL", SEMANTIC_RED),
+        _ if score >= 50 => ("HIGH RISK", SEMANTIC_RED),
+        _ if score >= 25 => ("CAUTION", SEMANTIC_AMBER),
+        _ => ("SAFE", ACCENT_MINT_BRIGHT),
     }
 }
 
