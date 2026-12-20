@@ -8,6 +8,11 @@ pub use radar;
 pub use rarity;
 pub use seaport;
 pub use solana_mint;
+pub use wallet::{
+    BatchCall, EIP7702_MAGIC, EIP7702_TX_TYPE, Eip7702Authorization, SignedAuthorization,
+    eip7702_authorization_hash, encode_batch_execute_calldata, sign_eip7702_authorization,
+    sign_eip7702_type4_tx,
+};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -353,6 +358,49 @@ impl PortfolioPnlReport {
         }
         out
     }
+}
+
+async fn try_multicall3_eth_balances(
+    pool: &RpcPool,
+    wallets: &[StoredWalletMeta],
+) -> Option<Vec<u128>> {
+    let mut calls = Vec::with_capacity(wallets.len());
+    for w in wallets {
+        let clean = w.address.trim().trim_start_matches("0x");
+        if clean.len() != 40 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        // Multicall3.getEthBalance(address) selector = 0x4d2301cc
+        calls.push(mempool::Multicall3Call {
+            target: mempool::MULTICALL3_ADDRESS.to_string(),
+            allow_failure: true,
+            call_data: format!(
+                "0x4d2301cc000000000000000000000000{}",
+                clean.to_ascii_lowercase()
+            ),
+        });
+    }
+
+    let batcher = mempool::Multicall3Batcher::new(ChainReadBackend::Pool(pool.clone()));
+    let results = batcher.aggregate3(&calls).await.ok()?;
+    if results.len() != wallets.len() {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(results.len());
+    for r in results {
+        if !r.success {
+            return None;
+        }
+        let hex_word = r.return_data.trim().trim_start_matches("0x");
+        if hex_word.len() < 64 {
+            return None;
+        }
+        // Parse low 128 bits of the uint256 balance word (safe for all practical ETH balances).
+        let bal = u128::from_str_radix(&hex_word[32..64], 16).ok()?;
+        out.push(bal);
+    }
+    Some(out)
 }
 
 /// Supported 1-click multi-chain RPC providers.
@@ -1064,19 +1112,63 @@ impl MasterMintEngine {
 
     pub async fn wallet_balances(&self, chain_id: u64) -> anyhow::Result<Vec<WalletBalanceReport>> {
         let wallets = self.storage.list_wallets().await?;
+        if wallets.is_empty() {
+            return Ok(Vec::new());
+        }
         let pool = self.rpc_pool(chain_id).await?;
-        let mut reports = Vec::with_capacity(wallets.len());
-        for w in wallets {
-            let bal = pool.get_balance(&w.address).await.unwrap_or(0);
-            reports.push(WalletBalanceReport {
+        let is_evm = self
+            .resolve_chain_by_id(chain_id)
+            .await
+            .map(|c| c.family == ChainFamily::Evm)
+            .unwrap_or(true);
+
+        // Fast path: batch all wallet balances in a single Multicall3 `getEthBalance` eth_call.
+        if is_evm
+            && wallets.len() > 1
+            && let Some(balances) = try_multicall3_eth_balances(&pool, &wallets).await
+        {
+            let reports = wallets
+                .into_iter()
+                .zip(balances)
+                .map(|(w, bal)| WalletBalanceReport {
+                    address: w.address,
+                    label: w.label,
+                    group: w.group_name,
+                    chain_id,
+                    balance_wei: bal.to_string(),
+                    balance_eth: format_eth(bal),
+                })
+                .collect();
+            return Ok(reports);
+        }
+
+        // Fallback: fetch concurrently instead of sequentially.
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, w) in wallets.into_iter().enumerate() {
+            let p = pool.clone();
+            set.spawn(async move {
+                let bal = p.get_balance(&w.address).await.unwrap_or(0);
+                (idx, w, bal)
+            });
+        }
+        let mut items = Vec::with_capacity(set.len());
+        while let Some(res) = set.join_next().await {
+            if let Ok(item) = res {
+                items.push(item);
+            }
+        }
+        items.sort_by_key(|(idx, _, _)| *idx);
+        let reports = items
+            .into_iter()
+            .map(|(_, w, bal)| WalletBalanceReport {
                 address: w.address,
                 label: w.label,
                 group: w.group_name,
                 chain_id,
                 balance_wei: bal.to_string(),
                 balance_eth: format_eth(bal),
-            });
-        }
+            })
+            .collect();
         Ok(reports)
     }
 
@@ -4619,6 +4711,76 @@ impl MasterMintEngine {
         })
     }
 
+    /// Automatic post-mint rule: when a tx is `Confirmed` with minted NFTs and
+    /// `settings.auto_sweep_enabled` is turned on with a valid destination vault,
+    /// extracts the real NFT contract and triggers an NFT sweep (dry-run safe unless
+    /// `allow_live_execution` is enabled AND vault is unlocked).
+    pub async fn check_and_auto_sweep_confirmed_tx(
+        &self,
+        chain_id: u64,
+        tx_hash: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let settings = self.storage.load_settings().await?;
+        if !settings.auto_sweep_enabled {
+            return Ok(None);
+        }
+        let Some(dest) = settings
+            .auto_sweep_destination
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| d.starts_with("0x") && d.len() == 42)
+        else {
+            return Ok(None);
+        };
+        let Some(tx_rec) = self.storage.get_tx_by_hash(tx_hash).await? else {
+            return Ok(None);
+        };
+        if tx_rec.status != TxStatus::Confirmed
+            || tx_rec.minted_token_ids.is_empty()
+            || tx_rec.wallet_address.eq_ignore_ascii_case(dest)
+        {
+            return Ok(None);
+        }
+
+        let pool = self.rpc_pool(chain_id).await?;
+        let Some(receipt) = pool.transaction_receipt(tx_hash).await? else {
+            return Ok(None);
+        };
+        let Some(nft_contract) = extract_minted_nft_contract(&receipt, &tx_rec.minted_token_ids[0])
+        else {
+            return Ok(None);
+        };
+        let token_ids: Vec<u128> = tx_rec
+            .minted_token_ids
+            .iter()
+            .filter_map(|id| id.trim().parse::<u128>().ok())
+            .collect();
+        if token_ids.is_empty() {
+            return Ok(None);
+        }
+
+        let live_allowed = settings.safety.allow_live_execution && self.is_vault_unlocked().await;
+        let req = NftSweepRequest {
+            chain_id,
+            contract_address: nft_contract.clone(),
+            standard: "erc721".to_string(),
+            destination: dest.to_string(),
+            wallet_group: None,
+            token_ids: token_ids.clone(),
+            erc1155_amount: 1,
+            dry_run: !live_allowed,
+        };
+        let report = self.sweep_nfts(req).await?;
+        let mode = if live_allowed { "LIVE" } else { "DRY-RUN" };
+        let summary = format!(
+            "Auto-Sweep ({mode}): {} item(s) of {nft_contract} {:?} -> {dest}",
+            report.items.len(),
+            token_ids
+        );
+        self.emit_log("INFO", summary.clone());
+        Ok(Some(summary))
+    }
+
     /// Loads on-chain NFT metadata and artwork preview for a confirmed mint transaction.
     /// Automatically resolves the real ERC-721 / ERC-1155 contract from the receipt's
     /// `Transfer` / `TransferSingle` logs (so SeaDrop and router mints resolve properly).
@@ -5921,5 +6083,64 @@ mod tests {
                 .any(|p| p.chain_id == 501 && p.http_url.contains("helius-rpc.com"))
         );
         assert!(build_provider_rpc_profiles(RpcProviderPreset::Infura, "   ").is_err());
+    }
+
+    #[tokio::test]
+    async fn multicall3_batch_balance_uses_single_eth_call() {
+        use httpmock::prelude::*;
+
+        let server = MockServer::start();
+        let w1 = "0x1111111111111111111111111111111111111111";
+        let w2 = "0x2222222222222222222222222222222222222222";
+        let pool = RpcPool::single(server.url("/rpc"), None).unwrap();
+
+        // Construct ABI-encoded Result[] return for aggregate3 with 2 balances: 1 wei and 255 wei.
+        let mut word = String::from("0x");
+        word.push_str(&format!("{:064x}", 32)); // array offset
+        word.push_str(&format!("{:064x}", 2)); // array length
+        word.push_str(&format!("{:064x}", 64)); // elem[0] offset
+        word.push_str(&format!("{:064x}", 224)); // elem[1] offset
+        // elem[0]: (success=true, bytes_offset=64, bytes_len=32, value=1)
+        word.push_str(&format!("{:064x}", 1));
+        word.push_str(&format!("{:064x}", 64));
+        word.push_str(&format!("{:064x}", 32));
+        word.push_str(&format!("{:064x}", 1));
+        // elem[1]: (success=true, bytes_offset=64, bytes_len=32, value=255)
+        word.push_str(&format!("{:064x}", 1));
+        word.push_str(&format!("{:064x}", 64));
+        word.push_str(&format!("{:064x}", 32));
+        word.push_str(&format!("{:064x}", 255));
+
+        let m = server.mock(|when, then| {
+            when.method(POST)
+                .path("/rpc")
+                .json_body_includes(r#"{"method":"eth_call"}"#);
+            then.status(200).json_body(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": word
+            }));
+        });
+
+        let wallets = vec![
+            StoredWalletMeta {
+                address: w1.to_string(),
+                label: "W1".to_string(),
+                group_name: "g".to_string(),
+                derivation_path: None,
+                created_at: Utc::now(),
+            },
+            StoredWalletMeta {
+                address: w2.to_string(),
+                label: "W2".to_string(),
+                group_name: "g".to_string(),
+                derivation_path: None,
+                created_at: Utc::now(),
+            },
+        ];
+
+        let balances = try_multicall3_eth_balances(&pool, &wallets).await.unwrap();
+        assert_eq!(balances, vec![1u128, 255u128]);
+        m.assert_calls(1);
     }
 }

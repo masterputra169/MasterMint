@@ -1,4 +1,10 @@
+pub mod eip7702;
 pub mod vault;
+pub use eip7702::{
+    BatchCall, EIP7702_MAGIC, EIP7702_TX_TYPE, Eip7702Authorization, SignedAuthorization,
+    eip7702_authorization_hash, encode_batch_execute_calldata, sign_eip7702_authorization,
+    sign_eip7702_type4_tx,
+};
 pub use vault::{
     DerivedWallet, DisperseRecipient, EncryptedVaultFile, Vault, VaultEntryMeta,
     compute_sweep_amount, delete_vault_password_from_keyring, derive_hd_wallets, generate_mnemonic,

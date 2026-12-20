@@ -4,8 +4,8 @@ use alloy_primitives::{Address, Bytes, TxKind, U256};
 use revm::{
     Context, ExecuteEvm, MainBuilder, MainContext,
     context::TxEnv,
-    context_interface::result::ExecutionResult,
-    database::InMemoryDB,
+    context_interface::{ContextTr, result::ExecutionResult},
+    database::{DatabaseCommit, InMemoryDB},
     state::{AccountInfo, Bytecode},
 };
 use rpc::ChainReadProvider;
@@ -264,6 +264,145 @@ fn run_revm_once(
         .transact(tx)
         .map_err(|e| anyhow::anyhow!("revm execution error: {e:?}"))?;
     Ok(res_and_state.result)
+}
+
+/// Simulates a batch of transactions sequentially against ONE shared in-memory REVM state.
+/// Mutations from tx #i (e.g., `totalMinted++`, balances, nonces) persist into tx #(i+1),
+/// catching mid-bundle reverts (like "wallet #8 hits sold out") before broadcasting.
+pub fn simulate_sequential_local_revm(
+    txs: &[SimulationRequest],
+    target_contract: &str,
+    contract_bytecode: &[u8],
+    initial_storage: &[(U256, U256)],
+    sender_balance_wei: u128,
+) -> anyhow::Result<Vec<SimulationOutcome>> {
+    if txs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let target = parse_address(target_contract)?;
+    let chain_id = txs[0].chain_id;
+    let tx_origin_restricted = contains_origin_opcode(contract_bytecode);
+
+    let mut db = InMemoryDB::default();
+    let bytecode = Bytecode::new_raw(Bytes::copy_from_slice(contract_bytecode));
+    db.insert_account_info(
+        target,
+        AccountInfo {
+            balance: U256::ZERO,
+            nonce: 1,
+            code_hash: bytecode.hash_slow(),
+            code: Some(bytecode),
+        },
+    );
+    for &(slot, val) in initial_storage {
+        db.insert_account_storage(target, slot, val)
+            .map_err(|e| anyhow::anyhow!("failed to seed revm storage: {e:?}"))?;
+    }
+
+    // Seed distinct callers with initial balance.
+    for req in txs {
+        let caller = parse_address(&req.from)?;
+        if !db.cache.accounts.contains_key(&caller) {
+            db.insert_account_info(
+                caller,
+                AccountInfo {
+                    balance: U256::from(sender_balance_wei),
+                    nonce: 0,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    let mut evm = Context::mainnet().with_db(db).build_mainnet();
+    let mut outcomes = Vec::with_capacity(txs.len());
+
+    for req in txs {
+        let caller = parse_address(&req.from)?;
+        let to = parse_address(&req.to)?;
+        let calldata = decode_hex_bytes(&req.calldata_hex)?;
+        let gas_limit = req.gas_limit.unwrap_or(3_000_000);
+        let nonce = evm
+            .db_mut()
+            .cache
+            .accounts
+            .get(&caller)
+            .map(|a| a.info.nonce)
+            .unwrap_or(0);
+
+        let tx = TxEnv::builder()
+            .caller(caller)
+            .kind(TxKind::Call(to))
+            .value(U256::from(req.value_wei))
+            .data(Bytes::from(calldata))
+            .gas_limit(gas_limit)
+            .gas_price(0)
+            .nonce(nonce)
+            .chain_id(Some(chain_id))
+            .build()
+            .map_err(|e| anyhow::anyhow!("failed to build revm TxEnv: {e:?}"))?;
+
+        let res_and_state = evm
+            .transact(tx)
+            .map_err(|e| anyhow::anyhow!("revm sequential error: {e:?}"))?;
+        let result = res_and_state.result;
+
+        let mut warnings = Vec::new();
+        if tx_origin_restricted {
+            warnings.push(
+                    "Contract bytecode contains ORIGIN opcode (0x32): may reject smart-contract BatchMinter calls"
+                        .to_string(),
+                );
+        }
+
+        match &result {
+            ExecutionResult::Success {
+                gas_used, output, ..
+            } => {
+                // Commit state changes so subsequent txs in the bundle observe them!
+                evm.db_mut().commit(res_and_state.state);
+                let recommended = apply_gas_buffer(*gas_used, req.gas_buffer_pct).max(21_000);
+                outcomes.push(SimulationOutcome {
+                    success: true,
+                    gas_used: *gas_used,
+                    recommended_gas_limit: recommended,
+                    return_data_hex: format!("0x{}", hex::encode(output.data())),
+                    revert_reason: None,
+                    engine_used: "revm_sequential".to_string(),
+                    tx_origin_restricted,
+                    warnings,
+                });
+            }
+            ExecutionResult::Revert { gas_used, output } => {
+                outcomes.push(SimulationOutcome {
+                    success: false,
+                    gas_used: *gas_used,
+                    recommended_gas_limit: apply_gas_buffer(*gas_used, req.gas_buffer_pct)
+                        .max(21_000),
+                    return_data_hex: format!("0x{}", hex::encode(output)),
+                    revert_reason: Some(decode_revert_bytes(output)),
+                    engine_used: "revm_sequential".to_string(),
+                    tx_origin_restricted,
+                    warnings,
+                });
+            }
+            ExecutionResult::Halt { gas_used, reason } => {
+                outcomes.push(SimulationOutcome {
+                    success: false,
+                    gas_used: *gas_used,
+                    recommended_gas_limit: apply_gas_buffer(*gas_used, req.gas_buffer_pct)
+                        .max(21_000),
+                    return_data_hex: "0x".to_string(),
+                    revert_reason: Some(format!("Halt: {reason:?}")),
+                    engine_used: "revm_sequential".to_string(),
+                    tx_origin_restricted,
+                    warnings,
+                });
+            }
+        }
+    }
+
+    Ok(outcomes)
 }
 
 /// Scan EVM bytecode for `ORIGIN` (0x32) opcode while skipping `PUSH1..PUSH32` immediate data.
@@ -545,5 +684,37 @@ mod tests {
             "MintQuantityExceedsMaxSupply(requested=4, max=3)"
         );
         assert!(humanize_revert_reason(&extracted).contains("Sold Out"));
+    }
+
+    #[test]
+    fn sequential_revm_persists_state_and_catches_second_tx_revert() {
+        // Minimal EVM contract:
+        // SLOAD(0) -> if non-zero: REVERT(0, 0)
+        // else: SSTORE(0, 1); STOP
+        // Bytecode: 60 00 54 15 60 0a 57 60 00 60 00 fd 5b 60 01 60 00 55 00
+        let code = hex::decode("60005415600c5760006000fd5b600160005500").unwrap();
+        let contract = "0x9999999999999999999999999999999999999999";
+        let req1 = SimulationRequest {
+            chain_id: 1,
+            from: "0x1111111111111111111111111111111111111111".to_string(),
+            to: contract.to_string(),
+            value_wei: 0,
+            calldata_hex: "0x".to_string(),
+            gas_limit: Some(100_000),
+            gas_buffer_pct: 20,
+        };
+        let req2 = SimulationRequest {
+            from: "0x2222222222222222222222222222222222222222".to_string(),
+            ..req1.clone()
+        };
+
+        let out = simulate_sequential_local_revm(&[req1, req2], contract, &code, &[], 0).unwrap();
+        assert_eq!(out.len(), 2);
+        assert!(out[0].success, "first tx should succeed");
+        assert!(
+            !out[1].success,
+            "second tx must revert after slot 0 flips to 1"
+        );
+        assert_eq!(out[0].engine_used, "revm_sequential");
     }
 }

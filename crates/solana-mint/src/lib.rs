@@ -1,3 +1,9 @@
+pub mod geyser;
+pub use geyser::{
+    GeyserCommitment, GeyserEvent, GeyserStreamConfig, build_ws_subscribe_frames,
+    build_yellowstone_subscribe_json, parse_ws_notification, spawn_solana_stream,
+};
+
 use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;

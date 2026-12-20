@@ -66,6 +66,10 @@ pub struct AppSettings {
     pub telegram_bot_token: Option<String>,
     #[serde(default)]
     pub telegram_chat_id: Option<String>,
+    #[serde(default)]
+    pub auto_sweep_enabled: bool,
+    #[serde(default)]
+    pub auto_sweep_destination: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -84,6 +88,8 @@ impl Default for AppSettings {
             discord_webhook_url: None,
             telegram_bot_token: None,
             telegram_chat_id: None,
+            auto_sweep_enabled: false,
+            auto_sweep_destination: None,
         }
     }
 }

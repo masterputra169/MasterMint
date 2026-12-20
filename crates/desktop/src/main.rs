@@ -276,6 +276,9 @@ enum Message {
     PreviewNft(u64, String, String),
     NftPreviewLoaded(Result<Box<NftPreview>, String>),
     CloseNftPreview,
+    ExportTxCsv,
+    AutoSweepToggled(bool),
+    AutoSweepDestChanged(String),
 
     // Artemis Backrun
     BackrunDeployerChanged(String),
@@ -571,6 +574,10 @@ struct MasterMintApp {
     // 1-click multi-chain RPC provider setup
     rpc_provider_choice: String,
     rpc_provider_key_input: String,
+
+    // Post-mint Auto-Sweep rule
+    auto_sweep_enabled: bool,
+    auto_sweep_dest_input: String,
 }
 
 impl MasterMintApp {
@@ -738,6 +745,9 @@ impl MasterMintApp {
 
             rpc_provider_choice: "Alchemy".to_string(),
             rpc_provider_key_input: String::new(),
+
+            auto_sweep_enabled: false,
+            auto_sweep_dest_input: String::new(),
         };
 
         let init_task = Task::perform(
@@ -1113,6 +1123,12 @@ impl MasterMintApp {
                     .clone()
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| DEFAULT_GITHUB_REPO.to_string());
+                self.auto_sweep_enabled = data.settings.auto_sweep_enabled;
+                self.auto_sweep_dest_input = data
+                    .settings
+                    .auto_sweep_destination
+                    .clone()
+                    .unwrap_or_default();
                 self.settings = data.settings;
                 self.vault_unlocked = data.vault_unlocked;
                 Task::none()
@@ -2385,6 +2401,9 @@ impl MasterMintApp {
                 s.ui_simple_mode = self.simple_mode;
                 s.github_repo = (!self.github_repo_input.trim().is_empty())
                     .then(|| self.github_repo_input.trim().to_string());
+                s.auto_sweep_enabled = self.auto_sweep_enabled;
+                s.auto_sweep_destination = (!self.auto_sweep_dest_input.trim().is_empty())
+                    .then(|| self.auto_sweep_dest_input.trim().to_string());
                 self.busy_ops += 1;
                 Task::perform(
                     async move {
@@ -2611,6 +2630,14 @@ impl MasterMintApp {
                 Task::none()
             }
             Message::LiveTxSyncLoaded(None) => Task::none(),
+            Message::AutoSweepToggled(v) => {
+                self.auto_sweep_enabled = v;
+                Task::none()
+            }
+            Message::AutoSweepDestChanged(v) => {
+                self.auto_sweep_dest_input = v;
+                Task::none()
+            }
             Message::AutoTxStatusResult(hash, res) => {
                 self.polling_txs.remove(&hash);
                 match res {
@@ -2635,7 +2662,11 @@ impl MasterMintApp {
                         };
                         self.push_toast(level, title, msg);
                         if let Some(engine) = self.engine.clone() {
-                            return Task::perform(
+                            let chain_id = st.chain_id;
+                            let tx_hash = st.tx_hash.clone();
+                            let run_sweep = st.status == TxStatus::Confirmed
+                                && self.settings.auto_sweep_enabled;
+                            let mut tasks = vec![Task::perform(
                                 async move {
                                     let txs = engine.storage().list_txs(50).await.ok()?;
                                     let pnl = engine.portfolio_pnl().await.ok()?;
@@ -2645,7 +2676,27 @@ impl MasterMintApp {
                                     Some(pair) => Message::LiveTxSyncLoaded(Some(pair)),
                                     None => Message::RefreshAll,
                                 },
-                            );
+                            )];
+                            if run_sweep && let Some(eng2) = self.engine.clone() {
+                                tasks.push(Task::perform(
+                                    async move {
+                                        match eng2
+                                            .check_and_auto_sweep_confirmed_tx(chain_id, &tx_hash)
+                                            .await
+                                        {
+                                            Ok(Some(s)) => Ok(s),
+                                            Ok(None) => Err(String::new()),
+                                            Err(e) => Err(format!("Auto-Sweep error: {e}")),
+                                        }
+                                    },
+                                    |res| match res {
+                                        Ok(s) => Message::ActionFeedback(Ok(s)),
+                                        Err(e) if !e.is_empty() => Message::ActionFeedback(Err(e)),
+                                        Err(_) => Message::RefreshAll,
+                                    },
+                                ));
+                            }
+                            return Task::batch(tasks);
                         }
                     }
                     _ => {}
@@ -2701,6 +2752,62 @@ impl MasterMintApp {
                 self.active_nft_preview = None;
                 self.nft_preview_error = None;
                 self.loading_nft_preview = false;
+                Task::none()
+            }
+            Message::ExportTxCsv => {
+                let mut csv = String::from(
+                    "created_at,chain_id,chain_name,status,tx_hash,wallet,nonce,gas_used,value_wei,minted_token_ids,error\n",
+                );
+                for tx in &self.txs {
+                    let chain_name = self.chain_display_name(tx.chain_id).replace(',', " ");
+                    let tokens = tx.minted_token_ids.join("|");
+                    let err = tx
+                        .error_message
+                        .as_deref()
+                        .unwrap_or("")
+                        .replace([',', '\n'], " ");
+                    let gas_used = tx.gas_used.map(|g| g.to_string()).unwrap_or_default();
+                    csv.push_str(&format!(
+                        "{},{},{},{:?},{},{},{},{},{},{},{}\n",
+                        tx.created_at.to_rfc3339(),
+                        tx.chain_id,
+                        chain_name,
+                        tx.status,
+                        tx.tx_hash,
+                        tx.wallet_address,
+                        tx.nonce,
+                        gas_used,
+                        tx.value_wei,
+                        tokens,
+                        err
+                    ));
+                }
+                let out_dir = std::env::var_os("USERPROFILE")
+                    .map(|p| std::path::PathBuf::from(p).join("Documents"))
+                    .filter(|p| p.exists())
+                    .unwrap_or_else(|| std::path::PathBuf::from("."));
+                let out_path = out_dir.join(format!(
+                    "mastermint-tx-history-{}.csv",
+                    Utc::now().format("%Y%m%d-%H%M%S")
+                ));
+                match std::fs::write(&out_path, csv) {
+                    Ok(()) => {
+                        let msg = format!(
+                            "Exported {} tx(s) to {}",
+                            self.txs.len(),
+                            out_path.display()
+                        );
+                        self.status_banner = msg.clone();
+                        self.push_log(msg.clone());
+                        self.push_toast(ToastLevel::Success, "CSV Exported", msg);
+                    }
+                    Err(e) => {
+                        let msg = format!("CSV export failed: {e}");
+                        self.status_banner = msg.clone();
+                        self.push_log(format!("ERROR {msg}"));
+                        self.push_toast(ToastLevel::Error, "Export Failed", msg);
+                    }
+                }
                 Task::none()
             }
             // Artemis Mempool Backrun
@@ -4705,22 +4812,42 @@ impl MasterMintApp {
             .spacing(8);
 
             if low_balance {
+                let faucet_url = testnet_faucet_url(self.current_chain_id());
+                let mut warn_row = row![
+                    lucide::triangle_alert().size(14).color(SEMANTIC_AMBER),
+                    text(if faucet_url.is_some() {
+                        format!("Balance is 0 {symbol}. Grab free testnet funds to test safely.")
+                    } else {
+                        format!("Balance is 0 {symbol}. Fund this wallet first or switch to Testnet for free testing.")
+                    })
+                    .size(12)
+                    .color(SEMANTIC_AMBER),
+                    Space::new().width(Length::Fill),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+
+                if let Some(url) = faucet_url {
+                    warn_row = warn_row.push(
+                        button(
+                            row![
+                                lucide::external_link().size(12).color(TEXT_PRIMARY),
+                                text("Get Free Faucet").size(12),
+                            ]
+                            .spacing(5)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([5, 10])
+                        .style(secondary_button_style)
+                        .on_press(Message::OpenUrl(url.to_string())),
+                    );
+                }
+
                 col = col.push(
-                    container(
-                        row![
-                            lucide::triangle_alert().size(14).color(SEMANTIC_AMBER),
-                            text(format!(
-                                "Balance is 0 {symbol}. Fund this wallet first (or open Guide for free testnet faucet links)."
-                            ))
-                            .size(12)
-                            .color(SEMANTIC_AMBER),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding(10)
-                    .width(Length::Fill)
-                    .style(alert_card_style(SEMANTIC_AMBER)),
+                    container(warn_row)
+                        .padding(10)
+                        .width(Length::Fill)
+                        .style(alert_card_style(SEMANTIC_AMBER)),
                 );
             }
             col.into()
@@ -8158,6 +8285,18 @@ impl MasterMintApp {
                     .label("Allow LIVE on-chain transaction broadcast (off = Dry-Run Safe)")
                     .style(mint_toggler_style(true))
                     .on_toggle(Message::SafetyAllowLiveToggled),
+                toggler(self.auto_sweep_enabled)
+                    .label("Auto-Sweep minted NFTs to vault when tx confirms")
+                    .style(mint_toggler_style(false))
+                    .on_toggle(Message::AutoSweepToggled),
+                text_input(
+                    "Auto-Sweep destination vault 0x... (optional)",
+                    &self.auto_sweep_dest_input,
+                )
+                .style(input_style)
+                .padding(8)
+                .on_input(Message::AutoSweepDestChanged)
+                .width(Length::Fill),
                 button(
                     row![
                         lucide::save()
@@ -9298,6 +9437,17 @@ impl MasterMintApp {
                 Space::new().width(Length::Fill),
                 button(
                     row![
+                        lucide::download().size(12).color(TEXT_PRIMARY),
+                        text("Export CSV").size(12),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 10])
+                .style(secondary_button_style)
+                .on_press(Message::ExportTxCsv),
+                button(
+                    row![
                         lucide::refresh_cw().size(12).color(TEXT_PRIMARY),
                         text("Refresh").size(12),
                     ]
@@ -9495,6 +9645,30 @@ impl MasterMintApp {
 
         page.push(tx_col).push(log_card).into()
     }
+}
+
+fn testnet_faucet_url(chain_id: u64) -> Option<&'static str> {
+    let url = match chain_id {
+        11155111 => "https://www.alchemy.com/faucets/ethereum-sepolia",
+        84532 => "https://www.alchemy.com/faucets/base-sepolia",
+        421614 => "https://www.alchemy.com/faucets/arbitrum-sepolia",
+        11155420 => "https://www.alchemy.com/faucets/optimism-sepolia",
+        97 => "https://www.bnbchain.org/en/testnet-faucet",
+        17000 => "https://cloud.google.com/application/web3/faucet/ethereum/holesky",
+        560048 => "https://cloud.google.com/application/web3/faucet/ethereum/hoodi",
+        80002 => "https://faucet.polygon.technology",
+        43113 => "https://core.app/tools/testnet-faucet/?subnet=c&token=c",
+        59141 => "https://www.alchemy.com/faucets/linea-sepolia",
+        534351 => "https://www.alchemy.com/faucets/scroll-sepolia",
+        168587773 => "https://faucet.quicknode.com/blast/sepolia",
+        999999999 => "https://www.alchemy.com/faucets/zora-sepolia",
+        10143 => "https://testnet.monad.xyz",
+        46630 => "https://faucet.testnet.chain.robinhood.com",
+        502 => "https://faucet.solana.com",
+        100001 => "https://coinfaucet.eu/en/btc-testnet/",
+        _ => return None,
+    };
+    Some(url)
 }
 
 fn paired_chain_slug(current_slug: &str, want_testnet: bool) -> Option<String> {

@@ -1,0 +1,60 @@
+name: Release Windows EXEs
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        run: cargo build --release --bin mastermint --bin mastermint-app
+
+      - name: Build standalone installer EXE
+        shell: pwsh
+        run: ./installer/build-installer.ps1
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mastermint-windows-exes
+          path: |
+            dist/mastermint-app.exe
+            dist/mastermint.exe
+            dist/MasterMint-Setup.exe
+
+      - name: Publish GitHub Release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/mastermint-app.exe
+            dist/mastermint.exe
+            dist/MasterMint-Setup.exe
+          generate_release_notes: true

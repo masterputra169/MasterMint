@@ -13,6 +13,15 @@ pub const BEAVERBUILD_RELAY: &str = "https://rpc.beaverbuild.org";
 pub const TITAN_BUILDER_RELAY: &str = "https://rpc.titanbuilder.xyz";
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 5;
 
+/// Default multi-builder Ethereum mainnet relay list (Flashbots + Titan + Beaverbuild).
+pub fn multi_builder_endpoints() -> Vec<String> {
+    vec![
+        FLASHBOTS_MAINNET_RELAY.to_string(),
+        TITAN_BUILDER_RELAY.to_string(),
+        BEAVERBUILD_RELAY.to_string(),
+    ]
+}
+
 #[derive(Debug, Error)]
 pub enum MevError {
     #[error("http request failed: {0}")]
@@ -318,6 +327,50 @@ impl RelayClient {
         }]);
         let result = self.post_signed(endpoint, "eth_callBundle", params).await?;
         parse_simulation(&result)
+    }
+
+    /// Simulates a bundle using MEV-Share `mev_simBundle` (sequential execution simulation
+    /// against `parent_block`, falling back to `eth_callBundle` if unsupported by the relay).
+    pub async fn simulate_mev_bundle(
+        &self,
+        bundle: &Bundle,
+        parent_block: Option<&str>,
+    ) -> anyhow::Result<SimulationResult> {
+        let endpoint = self.endpoints.first().ok_or(MevError::NoEndpoints)?;
+        let body: Vec<serde_json::Value> = bundle
+            .txs
+            .iter()
+            .map(|tx| serde_json::json!({ "tx": tx, "canRevert": false }))
+            .collect();
+        let params = serde_json::json!([{
+            "version": "v0.1",
+            "inclusion": {
+                "block": format!("0x{:x}", bundle.block_number),
+            },
+            "body": body,
+            "validity": {},
+            "simOptions": {
+                "parentBlock": parent_block.unwrap_or("latest"),
+            }
+        }]);
+        match self.post_signed(endpoint, "mev_simBundle", params).await {
+            Ok(result) => parse_simulation(&result),
+            Err(_) => self.simulate_bundle(bundle).await,
+        }
+    }
+
+    /// Pre-flight simulates the bundle sequentially first and aborts before broadcasting
+    /// if any transaction reverts (preventing wasted slots/fees on sold-out drops).
+    pub async fn simulate_and_send_bundle_all(
+        &self,
+        bundle: &Bundle,
+    ) -> anyhow::Result<(SimulationResult, Vec<BundleSubmission>)> {
+        let sim = self.simulate_mev_bundle(bundle, None).await?;
+        if !sim.success {
+            return Ok((sim, Vec::new()));
+        }
+        let subs = self.send_bundle_all(bundle).await;
+        Ok((sim, subs))
     }
 
     pub async fn get_bundle_stats(
@@ -639,5 +692,47 @@ mod tests {
         assert!(client.send_bundle(&bundle).await.is_err());
         assert!(client.simulate_bundle(&bundle).await.is_err());
         assert!(client.send_bundle_all(&bundle).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn simulate_and_send_aborts_on_revert() {
+        let relay = MockServer::start_async().await;
+        let sim_mock = relay
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/")
+                    .json_body_includes(r#"{"method":"mev_simBundle"}"#);
+                then.status(200).json_body(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "success": false,
+                        "error": "MintQuantityExceedsMaxSupply",
+                        "results": []
+                    }
+                }));
+            })
+            .await;
+        let send_mock = relay
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/")
+                    .json_body_includes(r#"{"method":"eth_sendBundle"}"#);
+                then.status(200).json_body(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": { "bundleHash": "0xabc" }
+                }));
+            })
+            .await;
+
+        let client = RelayClient::new(FlashbotsAuth::new(signer()), vec![relay.base_url()]);
+        let bundle = Bundle::new(vec!["0xdead".to_string()], 100);
+        let (sim, subs) = client.simulate_and_send_bundle_all(&bundle).await.unwrap();
+        assert!(!sim.success);
+        assert!(subs.is_empty());
+        sim_mock.assert_calls_async(1).await;
+        send_mock.assert_calls_async(0).await;
+        assert_eq!(multi_builder_endpoints().len(), 3);
     }
 }

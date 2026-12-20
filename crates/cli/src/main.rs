@@ -1098,8 +1098,42 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 }
                 let chain_id = resolve_chain_id(&engine, &chain).await?;
                 let amount = parse_wei(&amount_wei)?;
+                let mut recipients = Vec::new();
+                let all_wallets = engine.list_wallets().await?;
+                for item in &to {
+                    let trimmed = item.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let clean = trimmed
+                        .strip_prefix("0x")
+                        .or_else(|| trimmed.strip_prefix("0X"));
+                    let is_addr = clean
+                        .is_some_and(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+                    if is_addr {
+                        recipients.push(trimmed.to_string());
+                    } else {
+                        let matched: Vec<String> = all_wallets
+                            .iter()
+                            .filter(|w| {
+                                w.group_name.eq_ignore_ascii_case(trimmed)
+                                    && !w.address.eq_ignore_ascii_case(&from)
+                            })
+                            .map(|w| w.address.clone())
+                            .collect();
+                        if matched.is_empty() {
+                            bail!(
+                                "Recipient `{trimmed}` is neither a valid 0x address nor a wallet group with other addresses"
+                            );
+                        }
+                        recipients.extend(matched);
+                    }
+                }
+                if recipients.is_empty() {
+                    bail!("No disperse recipients resolved");
+                }
                 let hashes = engine
-                    .disperse_eth(chain_id, &from, &to, amount, !live)
+                    .disperse_eth(chain_id, &from, &recipients, amount, !live)
                     .await?;
                 print_output(cli.json, &hashes, &hashes.join("\n"))?;
             }
