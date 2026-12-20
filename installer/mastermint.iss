@@ -2,7 +2,7 @@
 [Setup]
 AppId={{8F6D5A1C-4B3E-4E2A-9B1F-7C6D5E4F3A2B}
 AppName=MasterMint
-AppVersion=0.1.0
+AppVersion=0.1.1
 AppPublisher=MasterMint
 DefaultDirName={localappdata}\Programs\MasterMint
 DefaultGroupName=MasterMint

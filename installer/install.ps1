@@ -1,4 +1,4 @@
-﻿# MasterMint Windows Installer Script
+# MasterMint Windows Installer Script
 # Installs MasterMint Desktop (mastermint-app.exe) and CLI/MCP (mastermint.exe)
 # into %LOCALAPPDATA%\Programs\MasterMint, adds Desktop & Start Menu shortcuts,
 # adds MasterMint to User PATH, and registers Add/Remove Programs uninstaller.
@@ -6,7 +6,7 @@
 $ErrorActionPreference = "Stop"
 
 $AppName      = "MasterMint"
-$AppVersion   = "0.1.0"
+$AppVersion   = "0.1.1"
 $Publisher    = "MasterMint"
 $InstallDir   = Join-Path $env:LOCALAPPDATA "Programs\MasterMint"
 $SourceDir    = $PSScriptRoot

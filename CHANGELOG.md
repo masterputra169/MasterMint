@@ -1,0 +1,45 @@
+# Changelog
+
+All notable changes to **MasterMint** are documented in this file.
+
+## [0.1.1] - 2026-12-20
+
+### Added
+- **EIP-7702 Gas Sponsorship & Atomic Batch Mint (Type-4 `0x04`)**:
+  - `wallet::eip7702` authorization signing (`MAGIC = 0x05`), `execute((address,uint256,bytes)[])` batch calldata encoding, and Type-4 signed envelope support.
+  - CLI commands: `mastermint eip7702 sign-auth`, `mastermint eip7702 build-type4`.
+  - GUI panel in **Tasks & Sniper → Advanced Execution**.
+- **Sequential Bundle Simulation & Multi-Builder MEV**:
+  - Shared-state `revm` sequential simulator (`simulate_sequential_local_revm`) catching mid-bundle reverts (e.g., sold-out mid-batch).
+  - `mev_simBundle` + `eth_callBundle` fallback and Flashbots + Titan + Beaverbuild multi-builder fan-out (`simulate_and_send_bundle_all`).
+  - CLI command: `mastermint mev sim-bundle`.
+  - GUI controls in **Tasks & Sniper → Advanced Execution**.
+- **Solana Ultra-Low-Latency Streaming (`solana_mint::geyser`)**:
+  - Pure-Rust, zero-`protoc` enhanced WebSocket streamer (`slotSubscribe`, `accountSubscribe`, `logsSubscribe`) with auto-reconnect and microsecond timing.
+  - Yellowstone Geyser gRPC filter payload builder (`build_yellowstone_subscribe_json`).
+  - CLI command: `mastermint solana stream-info`.
+  - GUI config/payload generator in **Solana & BTC**.
+- **Multi-Chain RPC Upgrade**:
+  - Live-verified public failover backups (`dRPC Public`, `PublicNode`, `BlastAPI Public`).
+  - 1-click **Quick-Configure RPC Provider** (`Alchemy`, `Infura`, `dRPC`, `Helius`) setting Priority-1 HTTP + WSS endpoints across supported chains.
+  - CLI command: `mastermint rpc apply-preset`.
+- **Performance & UX**:
+  - `Multicall3` batch balance reads (`getEthBalance`) with parallel `JoinSet` fallback.
+  - Real-time **Live Sync** transaction polling with automatic `Confirmed` / `Failed` status updates and RBF controls shown only for `Pending` transactions.
+  - **NFT Preview** card for confirmed mint transactions (automatic ERC-721/1155 contract resolution via receipt `Transfer` logs, SVG & raster image support, traits, explorer links).
+  - Global **`Mainnet | Testnet`** segmented switcher in both Simple and Pro Mode top bars.
+  - Redesigned **Blockchain Networks** card with segmented `All | Mainnet | Testnet` filter, dedicated custom network form, and 1-click `Use` button.
+  - Optional **Remember Password** via Windows Credential Manager (`io.mastermint.vault`) with auto-unlock and `Forget Saved`.
+  - **11 additional default testnets** (BNB Testnet, Holesky, Hoodi, Polygon Amoy, Avalanche Fuji, Linea Sepolia, Scroll Sepolia, Blast Sepolia, Zora Sepolia, Solana Devnet, Bitcoin Testnet).
+  - **Official Testnet Faucet** button in Simple Mode Step 1 when balance is zero.
+  - **Export CSV** button in **Console & Txs**.
+  - **Auto-Sweep** post-mint rule triggered automatically on confirmed transactions (dry-run safe unless live execution is enabled and vault is unlocked).
+  - **GitHub Actions CI/CD Release Pipeline** (`.github/workflows/release.yml`) with `SHA256SUMS.txt` checksum generation.
+
+### Fixed
+- Chain-accurate block explorer URLs (`Base Sepolia` always opens `sepolia.basescan.org` instead of falling back to `etherscan.io`), plus automatic DB backfill for existing installations.
+- CLI `mastermint wallet disperse --to <group>` now properly resolves wallet group names and excludes the sender address.
+
+## [0.1.0] - 2026-12-19
+- Initial full-Rust native Windows desktop suite (`mastermint-app.exe`), CLI (`mastermint.exe`), and standalone installer (`MasterMint-Setup.exe`).
+- Upgraded to Rust `1.100.1` (Edition 2024), Thin LTO release profile, and HFT pre-signed snipe pipeline.

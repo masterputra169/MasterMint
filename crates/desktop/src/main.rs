@@ -280,6 +280,22 @@ enum Message {
     AutoSweepToggled(bool),
     AutoSweepDestChanged(String),
 
+    // EIP-7702 & MEV Bundle UI
+    Eip7702SponsorChanged(String),
+    Eip7702DelegatorChanged(String),
+    Eip7702DelegateChanged(String),
+    Eip7702TargetChanged(String),
+    Eip7702CalldataChanged(String),
+    RunEip7702Build { live: bool },
+    MevBundleTxsChanged(String),
+    MevBundleRelayChanged(String),
+    RunMevSimBundle { send_live: bool },
+    AdvExecFeedback(Result<String, String>),
+
+    // Solana Geyser / Enhanced WS Stream UI
+    SolStreamWsChanged(String),
+    SolStreamPreview,
+
     // Artemis Backrun
     BackrunDeployerChanged(String),
     BackrunSelectorsChanged(String),
@@ -578,6 +594,20 @@ struct MasterMintApp {
     // Post-mint Auto-Sweep rule
     auto_sweep_enabled: bool,
     auto_sweep_dest_input: String,
+
+    // EIP-7702 & MEV Bundle panel
+    eip7702_sponsor_input: String,
+    eip7702_delegator_input: String,
+    eip7702_delegate_input: String,
+    eip7702_target_input: String,
+    eip7702_calldata_input: String,
+    mev_bundle_txs_input: String,
+    mev_bundle_relay_input: String,
+    adv_exec_output: String,
+
+    // Solana Geyser / Enhanced WS Stream preview
+    sol_stream_ws_input: String,
+    sol_stream_output: String,
 }
 
 impl MasterMintApp {
@@ -748,6 +778,18 @@ impl MasterMintApp {
 
             auto_sweep_enabled: false,
             auto_sweep_dest_input: String::new(),
+
+            eip7702_sponsor_input: String::new(),
+            eip7702_delegator_input: String::new(),
+            eip7702_delegate_input: String::new(),
+            eip7702_target_input: String::new(),
+            eip7702_calldata_input: "0x".to_string(),
+            mev_bundle_txs_input: String::new(),
+            mev_bundle_relay_input: String::new(),
+            adv_exec_output: "Build EIP-7702 Type-4 sponsored mints or simulate multi-builder MEV bundles (Flashbots + Titan + Beaverbuild) safely before broadcast.".to_string(),
+
+            sol_stream_ws_input: "wss://api.mainnet-beta.solana.com".to_string(),
+            sol_stream_output: "Preview Yellowstone Geyser gRPC & enhanced WS subscription payloads (slotSubscribe, accountSubscribe, logsSubscribe).".to_string(),
         };
 
         let init_task = Task::perform(
@@ -2636,6 +2678,154 @@ impl MasterMintApp {
             }
             Message::AutoSweepDestChanged(v) => {
                 self.auto_sweep_dest_input = v;
+                Task::none()
+            }
+            Message::Eip7702SponsorChanged(v) => {
+                self.eip7702_sponsor_input = v;
+                Task::none()
+            }
+            Message::Eip7702DelegatorChanged(v) => {
+                self.eip7702_delegator_input = v;
+                Task::none()
+            }
+            Message::Eip7702DelegateChanged(v) => {
+                self.eip7702_delegate_input = v;
+                Task::none()
+            }
+            Message::Eip7702TargetChanged(v) => {
+                self.eip7702_target_input = v;
+                Task::none()
+            }
+            Message::Eip7702CalldataChanged(v) => {
+                self.eip7702_calldata_input = v;
+                Task::none()
+            }
+            Message::MevBundleTxsChanged(v) => {
+                self.mev_bundle_txs_input = v;
+                Task::none()
+            }
+            Message::MevBundleRelayChanged(v) => {
+                self.mev_bundle_relay_input = v;
+                Task::none()
+            }
+            Message::RunEip7702Build { live } => {
+                let Some(engine) = self.engine.clone() else {
+                    return Task::none();
+                };
+                let chain_id = self.current_chain_id();
+                let sponsor = self.eip7702_sponsor_input.clone();
+                let delegator = self.eip7702_delegator_input.clone();
+                let delegate = self.eip7702_delegate_input.clone();
+                let target = self.eip7702_target_input.clone();
+                let calldata = self.eip7702_calldata_input.clone();
+                self.busy_ops += 1;
+                Task::perform(
+                    async move {
+                        let r = engine
+                            .build_eip7702_type4_mint(
+                                chain_id, &sponsor, &delegator, &delegate, &target, &calldata, 0,
+                                300_000, !live,
+                            )
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(format!(
+                            "EIP-7702 Type-4 ({}) ok · tx_hash={} · gas={:.2} gwei · broadcast={:?}",
+                            if r.dry_run { "DRY-RUN" } else { "LIVE" },
+                            r.tx_hash,
+                            r.max_fee_gwei,
+                            r.broadcast_tx_hash
+                        ))
+                    },
+                    Message::AdvExecFeedback,
+                )
+            }
+            Message::RunMevSimBundle { send_live } => {
+                let Some(engine) = self.engine.clone() else {
+                    return Task::none();
+                };
+                let chain_id = self.current_chain_id();
+                let txs: Vec<String> = self
+                    .mev_bundle_txs_input
+                    .split([',', '\n'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+                let relay = (!self.mev_bundle_relay_input.trim().is_empty())
+                    .then(|| self.mev_bundle_relay_input.trim().to_string());
+                self.busy_ops += 1;
+                Task::perform(
+                    async move {
+                        let r = engine
+                            .simulate_mev_bundle_with_guardrails(
+                                chain_id,
+                                txs,
+                                None,
+                                relay.as_deref(),
+                                send_live,
+                            )
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(format!(
+                            "MEV Sim (block {}): success={} · gas_used={:?} · error={:?} · builders={} · sent={}",
+                            r.target_block,
+                            r.success,
+                            r.gas_used,
+                            r.error,
+                            r.endpoints.len(),
+                            r.submissions.len()
+                        ))
+                    },
+                    Message::AdvExecFeedback,
+                )
+            }
+            Message::AdvExecFeedback(Ok(msg)) => {
+                self.busy_ops = self.busy_ops.saturating_sub(1);
+                self.adv_exec_output = msg.clone();
+                self.status_banner = msg.clone();
+                self.push_log(msg.clone());
+                self.push_toast(ToastLevel::Success, "Advanced Execution", msg);
+                Task::none()
+            }
+            Message::AdvExecFeedback(Err(err)) => {
+                self.busy_ops = self.busy_ops.saturating_sub(1);
+                self.adv_exec_output = format!("ERROR: {err}");
+                self.status_banner = format!("Advanced exec error: {err}");
+                self.push_log(format!("ERROR: {err}"));
+                self.push_toast(ToastLevel::Error, "Advanced Execution Failed", err);
+                Task::none()
+            }
+            Message::SolStreamWsChanged(v) => {
+                self.sol_stream_ws_input = v;
+                Task::none()
+            }
+            Message::SolStreamPreview => {
+                let watch_accounts = if self.sol_cm_input.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![self.sol_cm_input.trim().to_string()]
+                };
+                let cfg = engine::solana_mint::GeyserStreamConfig {
+                    ws_url: self.sol_stream_ws_input.trim().to_string(),
+                    x_token: None,
+                    commitment: engine::solana_mint::GeyserCommitment::Processed,
+                    watch_accounts,
+                    watch_programs: vec![
+                        engine::solana_mint::CANDY_MACHINE_V3_PROGRAM_ID.to_string(),
+                    ],
+                };
+                let ws_frames = engine::solana_mint::build_ws_subscribe_frames(&cfg);
+                let grpc_json = engine::solana_mint::build_yellowstone_subscribe_json(&cfg);
+                self.sol_stream_output = format!(
+                    "WS Frames ({}):\n{}\n\nYellowstone Geyser gRPC Filter:\n{}",
+                    ws_frames.len(),
+                    serde_json::to_string_pretty(&ws_frames).unwrap_or_default(),
+                    serde_json::to_string_pretty(&grpc_json).unwrap_or_default()
+                );
+                self.status_banner = format!(
+                    "Generated {} Solana stream subscription frame(s)",
+                    ws_frames.len()
+                );
                 Task::none()
             }
             Message::AutoTxStatusResult(hash, res) => {
@@ -6843,6 +7033,93 @@ impl MasterMintApp {
             );
         }
 
+        let adv_card = container(
+            column![
+                row![
+                    lucide::shield_check().size(16).color(ACCENT_MINT_BRIGHT),
+                    text("Advanced Execution: EIP-7702 Gas Sponsorship & MEV Bundle Sim")
+                        .size(16)
+                        .color(TEXT_PRIMARY),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                row![
+                    text_input("Sponsor Wallet 0x...", &self.eip7702_sponsor_input)
+                        .style(input_style)
+                        .padding(8)
+                        .on_input(Message::Eip7702SponsorChanged)
+                        .width(Length::Fill),
+                    text_input("Delegator Wallet 0x...", &self.eip7702_delegator_input)
+                        .style(input_style)
+                        .padding(8)
+                        .on_input(Message::Eip7702DelegatorChanged)
+                        .width(Length::Fill),
+                    text_input("Batch Delegate 0x...", &self.eip7702_delegate_input)
+                        .style(input_style)
+                        .padding(8)
+                        .on_input(Message::Eip7702DelegateChanged)
+                        .width(Length::Fill),
+                ]
+                .spacing(8),
+                row![
+                    text_input("Target NFT Contract 0x...", &self.eip7702_target_input)
+                        .style(input_style)
+                        .padding(8)
+                        .on_input(Message::Eip7702TargetChanged)
+                        .width(Length::Fill),
+                    text_input("Calldata (0x...)", &self.eip7702_calldata_input)
+                        .style(input_style)
+                        .padding(8)
+                        .on_input(Message::Eip7702CalldataChanged)
+                        .width(Length::Fill),
+                    button(text("Dry-Run Type-4").size(12))
+                        .padding([8, 12])
+                        .style(secondary_button_style)
+                        .on_press(Message::RunEip7702Build { live: false }),
+                    button(text("Send Live Type-4").size(12))
+                        .padding([8, 12])
+                        .style(danger_button_style)
+                        .on_press(Message::RunEip7702Build { live: true }),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                row![
+                    text_input(
+                        "Raw signed bundle txs (comma-separated 0x...)",
+                        &self.mev_bundle_txs_input,
+                    )
+                    .style(input_style)
+                    .padding(8)
+                    .on_input(Message::MevBundleTxsChanged)
+                    .width(Length::FillPortion(3)),
+                    text_input("Relay override (optional)", &self.mev_bundle_relay_input)
+                        .style(input_style)
+                        .padding(8)
+                        .on_input(Message::MevBundleRelayChanged)
+                        .width(Length::FillPortion(1)),
+                    button(text("Sim mev_simBundle").size(12))
+                        .padding([8, 12])
+                        .style(secondary_button_style)
+                        .on_press(Message::RunMevSimBundle { send_live: false }),
+                    button(text("Sim & Fan-Out").size(12))
+                        .padding([8, 12])
+                        .style(primary_button_style)
+                        .on_press(Message::RunMevSimBundle { send_live: true }),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                container(text(&self.adv_exec_output).size(12).color(TEXT_SECONDARY))
+                    .padding(10)
+                    .width(Length::Fill)
+                    .style(elevated_card_style),
+            ]
+            .spacing(10),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(card_style);
+
+        tasks_page = tasks_page.push(adv_card);
         tasks_page.into()
     }
 
@@ -6994,6 +7271,42 @@ impl MasterMintApp {
                 .padding(12)
                 .width(Length::Fill)
                 .style(elevated_card_style),
+        );
+
+        sol_col = sol_col.push(
+            container(
+                column![
+                    row![
+                        lucide::activity().size(14).color(ACCENT_MINT_BRIGHT),
+                        text("Yellowstone Geyser gRPC & Enhanced WS Stream Config")
+                            .size(13)
+                            .color(TEXT_PRIMARY),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                    row![
+                        text_input(
+                            "wss://mainnet.helius-rpc.com/?api-key=...",
+                            &self.sol_stream_ws_input
+                        )
+                        .style(input_style)
+                        .padding(8)
+                        .on_input(Message::SolStreamWsChanged)
+                        .width(Length::Fill),
+                        button(text("Generate Stream Payload").size(12))
+                            .padding([8, 12])
+                            .style(secondary_button_style)
+                            .on_press(Message::SolStreamPreview),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    text(&self.sol_stream_output).size(11).color(TEXT_MUTED),
+                ]
+                .spacing(8),
+            )
+            .padding(12)
+            .width(Length::Fill)
+            .style(elevated_card_style),
         );
 
         let sol_card = container(sol_col)

@@ -4,6 +4,7 @@ pub use bridge;
 pub use btc_ordinals;
 pub use detection::security;
 pub use mempool::artemis;
+pub use mev;
 pub use radar;
 pub use rarity;
 pub use seaport;
@@ -39,8 +40,8 @@ use mev::{
     FLASHBOTS_SEPOLIA_RELAY, FlashbotsAuth, RelayClient,
 };
 use rpc::{
-    BlockProvider, ChainReadBackend, ChainReadProvider, EndpointHealth, RpcEndpointConfig, RpcPool,
-    WsEvent, spawn_ws_logs_stream, spawn_ws_stream,
+    BlockProvider, ChainReadBackend, ChainReadProvider, EndpointHealth, RawTxBroadcaster,
+    RpcEndpointConfig, RpcPool, WsEvent, spawn_ws_logs_stream, spawn_ws_stream,
 };
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -401,6 +402,34 @@ async fn try_multicall3_eth_balances(
         out.push(bal);
     }
     Some(out)
+}
+
+/// Result of signing/building an EIP-7702 Type-4 sponsored batch mint transaction.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Eip7702Type4Report {
+    pub chain_id: u64,
+    pub sponsor: String,
+    pub delegator: String,
+    pub delegate_contract: String,
+    pub target_contract: String,
+    pub tx_hash: String,
+    pub raw_tx_hex: String,
+    pub authorization: SignedAuthorization,
+    pub max_fee_gwei: f64,
+    pub dry_run: bool,
+    pub broadcast_tx_hash: Option<String>,
+}
+
+/// Result of sequential MEV bundle simulation (`mev_simBundle`) and optional multi-builder send.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MevBundleSimReport {
+    pub chain_id: u64,
+    pub target_block: u64,
+    pub endpoints: Vec<String>,
+    pub success: bool,
+    pub gas_used: Option<u64>,
+    pub error: Option<String>,
+    pub submissions: Vec<(String, Result<String, String>)>,
 }
 
 /// Supported 1-click multi-chain RPC providers.
@@ -4779,6 +4808,198 @@ impl MasterMintEngine {
         );
         self.emit_log("INFO", summary.clone());
         Ok(Some(summary))
+    }
+
+    /// Signs an EIP-7702 (`MAGIC = 0x05`) authorization tuple using an unlocked vault wallet.
+    pub async fn sign_eip7702_auth_for_wallet(
+        &self,
+        chain_id: u64,
+        wallet_address: &str,
+        delegate_address: &str,
+        nonce_override: Option<u64>,
+    ) -> anyhow::Result<SignedAuthorization> {
+        let nonce = match nonce_override {
+            Some(n) => n,
+            None => {
+                let pool = self.rpc_pool(chain_id).await?;
+                pool.transaction_count(wallet_address).await?
+            }
+        };
+        let guard = self.vault.read().await;
+        let vault = guard
+            .as_ref()
+            .ok_or_else(|| anyhow!("vault is locked — unlock vault first"))?;
+        let signer = vault.signer_for(wallet_address, chain_id)?;
+        let auth = Eip7702Authorization {
+            chain_id,
+            delegate_address: delegate_address.trim().to_string(),
+            nonce,
+        };
+        Ok(sign_eip7702_authorization(&signer, &auth)?)
+    }
+
+    /// Builds, signs, and optionally broadcasts an EIP-7702 Type-4 (`0x04`) sponsored
+    /// batch mint transaction where `sponsor_addr` pays gas for `delegator_addr`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn build_eip7702_type4_mint(
+        &self,
+        chain_id: u64,
+        sponsor_addr: &str,
+        delegator_addr: &str,
+        delegate_addr: &str,
+        target_addr: &str,
+        calldata_hex: &str,
+        value_wei: u128,
+        gas_limit: u64,
+        dry_run: bool,
+    ) -> anyhow::Result<Eip7702Type4Report> {
+        let settings = self.storage.load_settings().await?;
+        if !dry_run && !settings.safety.allow_live_execution {
+            bail!(
+                "Safety policy blocks live EIP-7702 broadcast: enable allow_live_execution first"
+            );
+        }
+
+        let pool = self.rpc_pool(chain_id).await?;
+        let (sponsor_nonce, delegator_nonce, gas_quote) = tokio::try_join!(
+            pool.transaction_count(sponsor_addr),
+            pool.transaction_count(delegator_addr),
+            self.quote_gas(chain_id, &GasStrategy::Standard),
+        )?;
+
+        if gas_quote.max_fee_gwei > settings.safety.max_fee_gwei as f64 {
+            bail!(
+                "Safety cap exceeded: gas {:.2} gwei > max_fee_gwei ({})",
+                gas_quote.max_fee_gwei,
+                settings.safety.max_fee_gwei
+            );
+        }
+
+        let clean_data = calldata_hex
+            .trim()
+            .strip_prefix("0x")
+            .or_else(|| calldata_hex.trim().strip_prefix("0X"))
+            .unwrap_or(calldata_hex.trim());
+        let inner_data = if clean_data.is_empty() {
+            Vec::new()
+        } else {
+            hex::decode(clean_data).context("invalid calldata hex")?
+        };
+        let batch_data = encode_batch_execute_calldata(&[BatchCall {
+            target: target_addr.trim().to_string(),
+            value_wei,
+            data: inner_data,
+        }])?;
+
+        let (signed_auth, signed_tx) = {
+            let guard = self.vault.read().await;
+            let vault = guard
+                .as_ref()
+                .ok_or_else(|| anyhow!("vault is locked — unlock vault first"))?;
+            let sponsor_signer = vault.signer_for(sponsor_addr, chain_id)?;
+            let delegator_signer = vault.signer_for(delegator_addr, chain_id)?;
+            let auth = sign_eip7702_authorization(
+                &delegator_signer,
+                &Eip7702Authorization {
+                    chain_id,
+                    delegate_address: delegate_addr.trim().to_string(),
+                    nonce: delegator_nonce,
+                },
+            )?;
+            let tx = sign_eip7702_type4_tx(
+                &sponsor_signer,
+                sponsor_nonce,
+                gas_quote.max_priority_fee_per_gas_wei,
+                gas_quote.max_fee_per_gas_wei,
+                gas_limit,
+                delegator_addr.trim(),
+                value_wei,
+                &batch_data,
+                &[],
+                std::slice::from_ref(&auth),
+            )?;
+            (auth, tx)
+        };
+
+        let broadcast_hash = if dry_run {
+            None
+        } else {
+            Some(pool.send_raw_transaction(&signed_tx.raw_tx).await?)
+        };
+
+        Ok(Eip7702Type4Report {
+            chain_id,
+            sponsor: sponsor_addr.trim().to_string(),
+            delegator: delegator_addr.trim().to_string(),
+            delegate_contract: delegate_addr.trim().to_string(),
+            target_contract: target_addr.trim().to_string(),
+            tx_hash: signed_tx.tx_hash,
+            raw_tx_hex: signed_tx.raw_tx,
+            authorization: signed_auth,
+            max_fee_gwei: gas_quote.max_fee_gwei,
+            dry_run,
+            broadcast_tx_hash: broadcast_hash,
+        })
+    }
+
+    /// Simulates a raw transaction bundle via `mev_simBundle` (fallback `eth_callBundle`)
+    /// and optionally fans it out to Flashbots + Titan + Beaverbuild if simulation passes.
+    pub async fn simulate_mev_bundle_with_guardrails(
+        &self,
+        chain_id: u64,
+        raw_txs: Vec<String>,
+        target_block: Option<u64>,
+        relay_override: Option<&str>,
+        send_live: bool,
+    ) -> anyhow::Result<MevBundleSimReport> {
+        if raw_txs.is_empty() {
+            bail!("provide at least one 0x-prefixed raw signed transaction");
+        }
+        let settings = self.storage.load_settings().await?;
+        if send_live && !settings.safety.allow_live_execution {
+            bail!("Safety policy blocks live bundle send: enable allow_live_execution first");
+        }
+
+        let block_num = match target_block {
+            Some(b) => b,
+            None => self.rpc_pool(chain_id).await?.current_block().await? + 1,
+        };
+
+        let endpoints = if let Some(url) = relay_override.filter(|s| !s.trim().is_empty()) {
+            vec![url.trim().to_string()]
+        } else if chain_id == 11155111 {
+            vec![FLASHBOTS_SEPOLIA_RELAY.to_string()]
+        } else {
+            mev::multi_builder_endpoints()
+        };
+
+        // Ephemeral auth signer for Flashbots X-Flashbots-Signature reputation header.
+        let mut auth_key = [0u8; 32];
+        auth_key[31] = 0x42;
+        let auth_signer = wallet::Signer::from_private_key(&auth_key, chain_id)?;
+        let client = RelayClient::new(FlashbotsAuth::new(auth_signer), endpoints.clone());
+        let bundle = Bundle::new(raw_txs, block_num);
+
+        let (sim_res, submissions) = if send_live {
+            let (sim, subs) = client.simulate_and_send_bundle_all(&bundle).await?;
+            let mapped = subs
+                .into_iter()
+                .map(|s| (s.endpoint, s.bundle_hash))
+                .collect();
+            (sim, mapped)
+        } else {
+            (client.simulate_mev_bundle(&bundle, None).await?, Vec::new())
+        };
+
+        Ok(MevBundleSimReport {
+            chain_id,
+            target_block: block_num,
+            endpoints,
+            success: sim_res.success,
+            gas_used: sim_res.gas_used,
+            error: sim_res.error,
+            submissions,
+        })
     }
 
     /// Loads on-chain NFT metadata and artwork preview for a confirmed mint transaction.

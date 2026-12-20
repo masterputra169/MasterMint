@@ -254,8 +254,77 @@ enum Commands {
         #[command(subcommand)]
         action: Option<ChainAction>,
     },
+    /// EIP-7702 (Pectra) gas sponsorship & Type-4 atomic batch mint helpers.
+    Eip7702 {
+        #[command(subcommand)]
+        action: Eip7702Action,
+    },
+    /// Sequential MEV bundle simulation (`mev_simBundle`) & multi-builder fan-out.
+    Mev {
+        #[command(subcommand)]
+        action: MevAction,
+    },
     /// Start the Model Context Protocol (MCP) stdio server for AI agents.
     Mcp,
+}
+
+#[derive(Subcommand)]
+enum Eip7702Action {
+    /// Sign an EIP-7702 (MAGIC = 0x05) delegation authorization tuple using a vault wallet.
+    SignAuth {
+        #[arg(long, default_value = "ethereum")]
+        chain: String,
+        #[arg(long)]
+        wallet: String,
+        #[arg(long)]
+        delegate: String,
+        #[arg(long)]
+        nonce: Option<u64>,
+    },
+    /// Build, sign, and optionally broadcast an EIP-7702 Type-4 (0x04) sponsored batch mint tx.
+    BuildType4 {
+        #[arg(long, default_value = "ethereum")]
+        chain: String,
+        #[arg(long)]
+        sponsor: String,
+        #[arg(long)]
+        delegator: String,
+        #[arg(long)]
+        delegate: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long, default_value = "0x")]
+        calldata: String,
+        #[arg(long, default_value = "0")]
+        value_wei: String,
+        #[arg(long, default_value_t = 300_000)]
+        gas_limit: u64,
+        #[arg(long)]
+        live: bool,
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum MevAction {
+    /// Simulate a raw signed tx bundle via `mev_simBundle` and optionally fan out to Flashbots + Titan + Beaverbuild.
+    SimBundle {
+        #[arg(long, default_value = "ethereum")]
+        chain: String,
+        #[arg(long, value_delimiter = ',')]
+        txs: Vec<String>,
+        #[arg(long)]
+        block: Option<u64>,
+        #[arg(long)]
+        relay: Option<String>,
+        #[arg(long)]
+        send: bool,
+        #[arg(long)]
+        live: bool,
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -297,6 +366,17 @@ enum SolanaAction {
         live: bool,
         #[arg(long)]
         yes: bool,
+    },
+    /// Generate Yellowstone Geyser gRPC & enhanced WS subscription payloads for a Candy Machine or program.
+    StreamInfo {
+        #[arg(long, default_value = "wss://api.mainnet-beta.solana.com")]
+        ws_url: String,
+        #[arg(long)]
+        x_token: Option<String>,
+        #[arg(long)]
+        account: Vec<String>,
+        #[arg(long)]
+        program: Vec<String>,
     },
 }
 
@@ -659,6 +739,14 @@ enum RpcAction {
     Bench {
         #[arg(long, default_value = "ethereum")]
         chain: String,
+    },
+    /// Quick-configure Priority-1 HTTP + WSS RPCs across all supported chains using one API key.
+    ApplyPreset {
+        /// alchemy, infura, drpc, or helius
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        api_key: String,
     },
 }
 
@@ -1221,6 +1309,22 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     .join("\n");
                 print_output(cli.json, &results, &human)?;
             }
+            RpcAction::ApplyPreset { provider, api_key } => {
+                let preset = engine::RpcProviderPreset::from_label(&provider);
+                let count = engine.apply_rpc_provider_preset(preset, &api_key).await?;
+                print_output(
+                    cli.json,
+                    &serde_json::json!({
+                        "provider": preset.label(),
+                        "configured_endpoints": count,
+                        "priority": 1
+                    }),
+                    &format!(
+                        "Configured {count} {} HTTP + WS RPC endpoint(s) at Priority 1",
+                        preset.label()
+                    ),
+                )?;
+            }
         },
         Commands::Gas { action } => match action {
             GasAction::Quote { chain, mode } => {
@@ -1502,6 +1606,26 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     info.candy_guard
                 );
                 print_output(cli.json, &info, &human)?;
+            }
+            SolanaAction::StreamInfo {
+                ws_url,
+                x_token,
+                account,
+                program,
+            } => {
+                let cfg = engine::solana_mint::GeyserStreamConfig {
+                    ws_url,
+                    x_token,
+                    commitment: engine::solana_mint::GeyserCommitment::Processed,
+                    watch_accounts: account,
+                    watch_programs: program,
+                };
+                let payload = serde_json::json!({
+                    "ws_subscribe_frames": engine::solana_mint::build_ws_subscribe_frames(&cfg),
+                    "yellowstone_grpc_subscribe": engine::solana_mint::build_yellowstone_subscribe_json(&cfg),
+                });
+                let human = serde_json::to_string_pretty(&payload)?;
+                print_output(cli.json, &payload, &human)?;
             }
             SolanaAction::Mint {
                 candy_machine,
@@ -2229,6 +2353,91 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 ),
             )?;
         }
+        Commands::Eip7702 { action } => match action {
+            Eip7702Action::SignAuth {
+                chain,
+                wallet,
+                delegate,
+                nonce,
+            } => {
+                let chain_id = resolve_chain_id(&engine, &chain).await?;
+                let auth = engine
+                    .sign_eip7702_auth_for_wallet(chain_id, &wallet, &delegate, nonce)
+                    .await?;
+                let human = format!(
+                    "Signed EIP-7702 Auth (chain={chain_id}, nonce={}, delegate={}): y_parity={} r={} s={}",
+                    auth.nonce, auth.delegate_address, auth.y_parity, auth.r_hex, auth.s_hex
+                );
+                print_output(cli.json, &auth, &human)?;
+            }
+            Eip7702Action::BuildType4 {
+                chain,
+                sponsor,
+                delegator,
+                delegate,
+                target,
+                calldata,
+                value_wei,
+                gas_limit,
+                live,
+                yes,
+            } => {
+                if live && !yes {
+                    bail!("Live EIP-7702 Type-4 broadcast requires --yes confirmation flag");
+                }
+                let chain_id = resolve_chain_id(&engine, &chain).await?;
+                let val = parse_wei(&value_wei)?;
+                let report = engine
+                    .build_eip7702_type4_mint(
+                        chain_id, &sponsor, &delegator, &delegate, &target, &calldata, val,
+                        gas_limit, !live,
+                    )
+                    .await?;
+                let human = format!(
+                    "EIP-7702 Type-4 ({}) tx_hash={} gas={:.2} gwei broadcast={:?}",
+                    if report.dry_run { "DRY-RUN" } else { "LIVE" },
+                    report.tx_hash,
+                    report.max_fee_gwei,
+                    report.broadcast_tx_hash
+                );
+                print_output(cli.json, &report, &human)?;
+            }
+        },
+        Commands::Mev { action } => match action {
+            MevAction::SimBundle {
+                chain,
+                txs,
+                block,
+                relay,
+                send,
+                live,
+                yes,
+            } => {
+                let send_live = send || live;
+                if send_live && !yes {
+                    bail!("Live MEV bundle send requires --yes confirmation flag");
+                }
+                let chain_id = resolve_chain_id(&engine, &chain).await?;
+                let report = engine
+                    .simulate_mev_bundle_with_guardrails(
+                        chain_id,
+                        txs,
+                        block,
+                        relay.as_deref(),
+                        send_live,
+                    )
+                    .await?;
+                let human = format!(
+                    "MEV Bundle Sim (chain={chain_id}, block={}): success={} gas_used={:?} error={:?} submissions={}",
+                    report.target_block,
+                    report.success,
+                    report.gas_used,
+                    report.error,
+                    report.submissions.len()
+                );
+                print_output(cli.json, &report, &human)?;
+            }
+        },
         Commands::Tx { action } => match action {
             TxAction::Status { tx_hash, chain } => {
                 let chain_id = resolve_chain_id(&engine, &chain).await?;
