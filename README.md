@@ -10,9 +10,10 @@
 
 <p align="center">
   <a href="https://github.com/masterputra169/MasterMint/releases/latest">
-    <img src="https://img.shields.io/github/v/release/masterputra169/MasterMint?color=10B981&label=release" alt="Latest Release" />
+    <img src="https://img.shields.io/badge/release-v0.1.0-10B981" alt="Latest Release v0.1.0" />
   </a>
-  <img src="https://img.shields.io/badge/rust-edition%202024-orange" alt="Rust Edition 2024" />
+  <img src="https://img.shields.io/badge/rust-1.100.1-orange" alt="Rust 1.100.1" />
+  <img src="https://img.shields.io/badge/edition-2024-lightgrey" alt="Rust Edition 2024" />
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" />
 </p>
 
@@ -78,7 +79,7 @@ Download from [GitHub Releases](https://github.com/masterputra169/MasterMint/rel
 
 ## Build from Source
 
-Requirements: **Rust stable** (edition 2024) and Windows SDK (`rc.exe` for embedding `.ico` resources on Windows).
+Requirements: **Rust `1.100.1+`** (stable, edition `2024`) and Windows SDK (`rc.exe` for embedding `.ico` resources on Windows).
 
 ```powershell
 # Format, lint, and test
