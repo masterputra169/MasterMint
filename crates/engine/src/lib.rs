@@ -735,6 +735,35 @@ impl MasterMintEngine {
         self.emit_log("INFO", "Vault locked and keys zeroized from memory");
     }
 
+    /// Returns true if a vault master password is saved in the OS Credential Manager.
+    pub fn has_saved_vault_password() -> bool {
+        matches!(wallet::load_vault_password_from_keyring(), Ok(Some(_)))
+    }
+
+    /// Saves the vault password in the OS Credential Manager (Windows Credential Manager /
+    /// macOS Keychain / Linux Secret Service) for optional auto-unlock on launch.
+    pub fn save_vault_password(password: &str) -> anyhow::Result<()> {
+        wallet::store_vault_password_in_keyring(password).map_err(Into::into)
+    }
+
+    /// Removes any saved vault password from the OS Credential Manager.
+    pub fn clear_saved_vault_password() -> anyhow::Result<()> {
+        wallet::delete_vault_password_from_keyring().map_err(Into::into)
+    }
+
+    /// Attempts to unlock an existing vault using a password stored in the OS Credential Manager.
+    /// Returns `Ok(Some(wallet_count))` on success, `Ok(None)` if no password is saved or no vault exists.
+    pub async fn try_auto_unlock_vault_from_keyring(&self) -> anyhow::Result<Option<usize>> {
+        if !self.vault_path.exists() {
+            return Ok(None);
+        }
+        let Some(pw) = wallet::load_vault_password_from_keyring()? else {
+            return Ok(None);
+        };
+        let count = self.unlock_or_create_vault(&pw).await?;
+        Ok(Some(count))
+    }
+
     /// Export a single wallet's `0x`-prefixed private key hex from the currently unlocked vault.
     pub async fn export_wallet_private_key(&self, address: &str) -> anyhow::Result<SecretString> {
         let guard = self.vault.read().await;

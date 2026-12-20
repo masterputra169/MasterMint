@@ -1,7 +1,8 @@
 pub mod vault;
 pub use vault::{
     DerivedWallet, DisperseRecipient, EncryptedVaultFile, Vault, VaultEntryMeta,
-    compute_sweep_amount, derive_hd_wallets, generate_mnemonic,
+    compute_sweep_amount, delete_vault_password_from_keyring, derive_hd_wallets, generate_mnemonic,
+    load_vault_password_from_keyring, store_vault_password_in_keyring,
 };
 
 use std::sync::atomic::{AtomicU64, Ordering};

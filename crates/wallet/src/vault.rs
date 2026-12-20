@@ -408,6 +408,15 @@ pub fn load_vault_password_from_keyring() -> WalletResult<Option<SecretString>> 
     }
 }
 
+pub fn delete_vault_password_from_keyring() -> WalletResult<()> {
+    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
+        .map_err(|e| WalletError::DecryptFailed(format!("keyring init: {e}")))?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(WalletError::DecryptFailed(format!("keyring delete: {e}"))),
+    }
+}
+
 // ---- BIP-39 / BIP-44 HD Wallet Derivation (m/44'/60'/0'/0/{index}) ----
 
 pub struct DerivedWallet {

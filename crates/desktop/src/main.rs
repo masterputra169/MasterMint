@@ -157,6 +157,7 @@ enum Message {
     EngineReady(Result<Arc<MasterMintEngine>, String>),
     SelectTab(NavTab),
     SelectChain(String),
+    SwitchNetworkMode(bool),
     RefreshAll,
     DataLoaded(Result<Box<SnapshotData>, String>),
 
@@ -194,6 +195,9 @@ enum Message {
 
     // Vault
     VaultPasswordChanged(String),
+    RememberPasswordToggled(bool),
+    ForgetSavedPassword,
+    AutoUnlockFinished(Result<Option<usize>, String>),
     UnlockVault,
     LockVault,
     HdCountChanged(String),
@@ -554,6 +558,11 @@ struct MasterMintApp {
     active_nft_preview: Option<NftPreview>,
     loading_nft_preview: bool,
     nft_preview_error: Option<String>,
+
+    // Network mode filter & OS keyring remember-password
+    network_is_testnet: bool,
+    remember_vault_password: bool,
+    has_saved_keyring_password: bool,
 }
 
 impl MasterMintApp {
@@ -714,6 +723,10 @@ impl MasterMintApp {
             active_nft_preview: None,
             loading_nft_preview: false,
             nft_preview_error: None,
+
+            network_is_testnet: false,
+            remember_vault_password: false,
+            has_saved_keyring_password: false,
         };
 
         let init_task = Task::perform(
@@ -960,7 +973,10 @@ impl MasterMintApp {
         match message {
             Message::EngineReady(Ok(engine)) => {
                 self.busy_ops = self.busy_ops.saturating_sub(1);
-                self.engine = Some(engine);
+                let has_saved = MasterMintEngine::has_saved_vault_password();
+                self.has_saved_keyring_password = has_saved;
+                self.remember_vault_password = has_saved;
+                self.engine = Some(engine.clone());
                 self.status_banner = "Engine ready — Embedded SQLite & Multi-Chain EVM".into();
                 self.push_log("MasterMint Engine initialized");
                 self.push_toast(
@@ -968,7 +984,19 @@ impl MasterMintApp {
                     "Engine Ready",
                     "Connected to embedded SQLite & multi-chain EVM pool",
                 );
-                Task::batch([self.reload_task(), Task::done(Message::RefreshGas)])
+                let mut tasks = vec![self.reload_task(), Task::done(Message::RefreshGas)];
+                if has_saved {
+                    tasks.push(Task::perform(
+                        async move {
+                            engine
+                                .try_auto_unlock_vault_from_keyring()
+                                .await
+                                .map_err(|e| e.to_string())
+                        },
+                        Message::AutoUnlockFinished,
+                    ));
+                }
+                Task::batch(tasks)
             }
             Message::EngineReady(Err(err)) => {
                 self.busy_ops = self.busy_ops.saturating_sub(1);
@@ -982,6 +1010,9 @@ impl MasterMintApp {
                 Task::none()
             }
             Message::SelectChain(slug) => {
+                if let Some(c) = self.chains.iter().find(|c| c.slug == slug) {
+                    self.network_is_testnet = c.is_testnet;
+                }
                 self.selected_chain_slug = slug;
                 self.gas_history.clear();
                 self.gas_quote = None;
@@ -989,6 +1020,38 @@ impl MasterMintApp {
                     "Switched active chain to {} (id={})",
                     self.selected_chain_slug,
                     self.current_chain_id()
+                ));
+                Task::done(Message::RefreshGas)
+            }
+            Message::SwitchNetworkMode(want_testnet) => {
+                if self.network_is_testnet == want_testnet {
+                    return Task::none();
+                }
+                self.network_is_testnet = want_testnet;
+                let paired = paired_chain_slug(&self.selected_chain_slug, want_testnet);
+                let next_slug = paired
+                    .filter(|s| {
+                        self.chains
+                            .iter()
+                            .any(|c| c.slug == *s && c.is_testnet == want_testnet)
+                    })
+                    .or_else(|| {
+                        self.chains
+                            .iter()
+                            .find(|c| c.is_testnet == want_testnet)
+                            .map(|c| c.slug.clone())
+                    });
+                if let Some(slug) = next_slug {
+                    self.selected_chain_slug = slug;
+                }
+                self.gas_history.clear();
+                self.gas_quote = None;
+                let mode_label = if want_testnet { "Testnet" } else { "Mainnet" };
+                self.status_banner =
+                    format!("Switched to {mode_label} — {}", self.selected_chain_slug);
+                self.push_log(format!(
+                    "Switched network mode to {mode_label} ({})",
+                    self.selected_chain_slug
                 ));
                 Task::done(Message::RefreshGas)
             }
@@ -1000,6 +1063,13 @@ impl MasterMintApp {
                     && let Some(first) = self.chain_options.first()
                 {
                     self.selected_chain_slug = first.clone();
+                }
+                if let Some(c) = data
+                    .chains
+                    .iter()
+                    .find(|c| c.slug == self.selected_chain_slug)
+                {
+                    self.network_is_testnet = c.is_testnet;
                 }
                 self.chains = data.chains;
                 self.targets = data.targets;
@@ -1698,6 +1768,9 @@ impl MasterMintApp {
             }
             Message::ActionFeedback(Ok(msg)) => {
                 self.busy_ops = self.busy_ops.saturating_sub(1);
+                if msg.contains("(saved to OS Credential Manager)") {
+                    self.has_saved_keyring_password = true;
+                }
                 self.status_banner = msg.clone();
                 self.push_toast(ToastLevel::Success, "Success", msg.clone());
                 self.push_log(msg);
@@ -1716,11 +1789,52 @@ impl MasterMintApp {
                 self.vault_password = v;
                 Task::none()
             }
+            Message::RememberPasswordToggled(v) => {
+                self.remember_vault_password = v;
+                Task::none()
+            }
+            Message::ForgetSavedPassword => {
+                match MasterMintEngine::clear_saved_vault_password() {
+                    Ok(()) => {
+                        self.has_saved_keyring_password = false;
+                        self.remember_vault_password = false;
+                        self.status_banner =
+                            "Removed saved vault password from Windows Credential Manager.".into();
+                        self.push_toast(
+                            ToastLevel::Success,
+                            "Credential Cleared",
+                            "Saved vault password removed from OS Credential Manager",
+                        );
+                        self.push_log("Cleared saved vault password from OS Credential Manager");
+                    }
+                    Err(err) => {
+                        self.status_banner = format!("Failed to clear saved password: {err}");
+                        self.push_log(format!("ERROR clearing keyring password: {err}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::AutoUnlockFinished(Ok(Some(n))) => {
+                self.vault_unlocked = true;
+                self.has_saved_keyring_password = true;
+                let msg = format!("Vault auto-unlocked from OS Credential Manager ({n} wallet(s))");
+                self.status_banner = msg.clone();
+                self.push_log(msg.clone());
+                self.push_toast(ToastLevel::Success, "Vault Unlocked", msg);
+                self.reload_task()
+            }
+            Message::AutoUnlockFinished(Ok(None)) => Task::none(),
+            Message::AutoUnlockFinished(Err(err)) => {
+                self.push_log(format!("WARN auto-unlock skipped: {err}"));
+                Task::none()
+            }
             Message::UnlockVault => {
                 let Some(engine) = self.engine.clone() else {
                     return Task::none();
                 };
-                let pw = SecretString::from(self.vault_password.clone());
+                let raw_pw = self.vault_password.clone();
+                let remember = self.remember_vault_password;
+                let pw = SecretString::from(raw_pw.clone());
                 self.busy_ops += 1;
                 Task::perform(
                     async move {
@@ -1728,7 +1842,15 @@ impl MasterMintApp {
                             .unlock_or_create_vault(&pw)
                             .await
                             .map_err(|e| e.to_string())?;
-                        Ok(format!("Vault unlocked ({n} wallet(s))"))
+                        let saved_note = if remember {
+                            match MasterMintEngine::save_vault_password(&raw_pw) {
+                                Ok(()) => " (saved to OS Credential Manager)",
+                                Err(_) => " (could not save to OS Credential Manager)",
+                            }
+                        } else {
+                            ""
+                        };
+                        Ok(format!("Vault unlocked ({n} wallet(s)){saved_note}"))
                     },
                     Message::ActionFeedback,
                 )
@@ -4349,11 +4471,11 @@ impl MasterMintApp {
         .align_y(Alignment::Center);
 
         let chain_picker = pick_list(
-            self.chain_options.clone(),
+            self.filtered_chain_options(),
             Some(self.selected_chain_slug.clone()),
             Message::SelectChain,
         )
-        .width(Length::Fixed(138.0))
+        .width(Length::Fixed(148.0))
         .padding([5, 10])
         .text_size(12)
         .style(pick_list_style)
@@ -4364,7 +4486,7 @@ impl MasterMintApp {
             .align_y(Alignment::Center);
 
         if !is_guide {
-            bar = bar.push(chain_picker);
+            bar = bar.push(self.view_network_switcher()).push(chain_picker);
         }
 
         bar = bar.push(self.view_mode_controls());
@@ -4479,6 +4601,7 @@ impl MasterMintApp {
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
+                self.view_remember_password_row(),
             ]
             .spacing(10)
             .into()
@@ -5196,13 +5319,97 @@ impl MasterMintApp {
             .into()
     }
 
+    fn filtered_chain_options(&self) -> Vec<String> {
+        let filtered: Vec<String> = self
+            .chains
+            .iter()
+            .filter(|c| c.is_testnet == self.network_is_testnet)
+            .map(|c| c.slug.clone())
+            .collect();
+        if filtered.is_empty() {
+            self.chain_options.clone()
+        } else {
+            filtered
+        }
+    }
+
+    fn view_network_switcher(&self) -> Element<'_, Message> {
+        let mainnet_active = !self.network_is_testnet;
+        let testnet_active = self.network_is_testnet;
+        let mainnet_btn = button(
+            text("Mainnet")
+                .size(11)
+                .color(if mainnet_active {
+                    Color::from_rgb(0.02, 0.08, 0.06)
+                } else {
+                    TEXT_SECONDARY
+                })
+                .wrapping(iced::widget::text::Wrapping::None),
+        )
+        .padding([4, 9])
+        .style(segment_button_style(mainnet_active))
+        .on_press(Message::SwitchNetworkMode(false));
+
+        let testnet_btn = button(
+            text("Testnet")
+                .size(11)
+                .color(if testnet_active {
+                    Color::from_rgb(0.02, 0.08, 0.06)
+                } else {
+                    TEXT_SECONDARY
+                })
+                .wrapping(iced::widget::text::Wrapping::None),
+        )
+        .padding([4, 9])
+        .style(segment_button_style(testnet_active))
+        .on_press(Message::SwitchNetworkMode(true));
+
+        container(row![mainnet_btn, testnet_btn].spacing(2))
+            .padding(3)
+            .style(segmented_shell_style)
+            .into()
+    }
+
+    fn view_remember_password_row(&self) -> Element<'_, Message> {
+        let mut r = row![
+            toggler(self.remember_vault_password)
+                .label("Remember password (Windows Credential Manager)")
+                .size(16)
+                .text_size(12)
+                .style(mint_toggler_style(false))
+                .on_toggle(Message::RememberPasswordToggled),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+
+        if self.has_saved_keyring_password {
+            r = r.push(
+                container(
+                    text("Saved in OS Keyring")
+                        .size(10)
+                        .color(ACCENT_MINT_BRIGHT),
+                )
+                .padding([2, 7])
+                .style(status_pill_style(ACCENT_MINT_BRIGHT)),
+            );
+            r = r.push(
+                button(text("Forget Saved").size(11))
+                    .padding([4, 9])
+                    .style(secondary_button_style)
+                    .on_press(Message::ForgetSavedPassword),
+            );
+        }
+
+        r.into()
+    }
+
     fn view_top_bar(&self) -> Element<'_, Message> {
         let chain_picker = pick_list(
-            self.chain_options.clone(),
+            self.filtered_chain_options(),
             Some(self.selected_chain_slug.clone()),
             Message::SelectChain,
         )
-        .width(Length::Fixed(132.0))
+        .width(Length::Fixed(148.0))
         .padding([5, 10])
         .text_size(12)
         .style(pick_list_style)
@@ -5254,22 +5461,33 @@ impl MasterMintApp {
             } else {
                 ACCENT_MINT_BRIGHT
             };
-            container(
-                row![
-                    container(Space::new())
-                        .width(Length::Fixed(6.0))
-                        .height(Length::Fixed(6.0))
-                        .style(dot_style(color)),
-                    text(if c.is_testnet { "Testnet" } else { "Mainnet" })
+            tooltip(
+                button(
+                    row![
+                        container(Space::new())
+                            .width(Length::Fixed(6.0))
+                            .height(Length::Fixed(6.0))
+                            .style(dot_style(color)),
+                        text(if c.is_testnet { "Testnet" } else { "Mainnet" })
+                            .size(11)
+                            .color(color)
+                            .wrapping(iced::widget::text::Wrapping::None),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .padding([3, 8])
+                .style(ghost_button_style)
+                .on_press(Message::SwitchNetworkMode(!c.is_testnet)),
+                container(
+                    text("Click to toggle Mainnet / Testnet")
                         .size(11)
-                        .color(color)
-                        .wrapping(iced::widget::text::Wrapping::None),
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center),
+                        .color(TEXT_PRIMARY),
+                )
+                .padding([5, 9])
+                .style(tooltip_style),
+                tooltip::Position::Bottom,
             )
-            .padding([3, 8])
-            .style(status_pill_style(color))
         });
 
         let mut left = row![
@@ -5289,6 +5507,7 @@ impl MasterMintApp {
             left,
             Space::new().width(Length::Fill),
             gas_pill,
+            self.view_network_switcher(),
             chain_picker,
             refresh_btn,
             self.view_mode_controls(),
@@ -7351,51 +7570,55 @@ impl MasterMintApp {
 
     fn view_vault(&self) -> Element<'_, Message> {
         let unlock_bar = container(
-            row![
-                text_input("Vault Master Password", &self.vault_password)
-                    .secure(true)
-                    .style(input_style)
-                    .padding(9)
-                    .on_input(Message::VaultPasswordChanged)
-                    .width(Length::Fill),
-                button(
-                    row![
-                        lucide::lock_open()
-                            .size(14)
-                            .color(Color::from_rgb(0.02, 0.08, 0.06)),
-                        text("Unlock / Create").size(13),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .padding([9, 14])
-                .style(primary_button_style)
-                .on_press(Message::UnlockVault),
-                button(
-                    row![
-                        lucide::lock().size(14).color(TEXT_PRIMARY),
-                        text("Lock").size(13),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .padding([9, 14])
-                .style(secondary_button_style)
-                .on_press(Message::LockVault),
-                button(
-                    row![
-                        lucide::refresh_cw().size(14).color(TEXT_PRIMARY),
-                        text("Balances").size(13),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .padding([9, 14])
-                .style(secondary_button_style)
-                .on_press(Message::RefreshBalances),
+            column![
+                row![
+                    text_input("Vault Master Password", &self.vault_password)
+                        .secure(true)
+                        .style(input_style)
+                        .padding(9)
+                        .on_input(Message::VaultPasswordChanged)
+                        .width(Length::Fill),
+                    button(
+                        row![
+                            lucide::lock_open()
+                                .size(14)
+                                .color(Color::from_rgb(0.02, 0.08, 0.06)),
+                            text("Unlock / Create").size(13),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([9, 14])
+                    .style(primary_button_style)
+                    .on_press(Message::UnlockVault),
+                    button(
+                        row![
+                            lucide::lock().size(14).color(TEXT_PRIMARY),
+                            text("Lock").size(13),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([9, 14])
+                    .style(secondary_button_style)
+                    .on_press(Message::LockVault),
+                    button(
+                        row![
+                            lucide::refresh_cw().size(14).color(TEXT_PRIMARY),
+                            text("Balances").size(13),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([9, 14])
+                    .style(secondary_button_style)
+                    .on_press(Message::RefreshBalances),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                self.view_remember_password_row(),
             ]
-            .spacing(10)
-            .align_y(Alignment::Center),
+            .spacing(10),
         )
         .padding(16)
         .style(card_style);
@@ -8058,22 +8281,143 @@ impl MasterMintApp {
 
         let rpc_card = container(rpc_col).padding(20).style(card_style);
 
+        let total_chains = self.chains.len();
+        let mainnet_count = self.chains.iter().filter(|c| !c.is_testnet).count();
+        let testnet_count = total_chains.saturating_sub(mainnet_count);
+
+        let filter_btn = |label: String, key: &'static str| {
+            let active = self.chain_filter == key;
+            button(
+                text(label)
+                    .size(11)
+                    .color(if active {
+                        Color::from_rgb(0.02, 0.08, 0.06)
+                    } else {
+                        TEXT_SECONDARY
+                    })
+                    .wrapping(iced::widget::text::Wrapping::None),
+            )
+            .padding([5, 10])
+            .style(segment_button_style(active))
+            .on_press(Message::ChainFilterSelected(key.to_string()))
+        };
+
+        let filter_shell = container(
+            row![
+                filter_btn(format!("All ({total_chains})"), "All"),
+                filter_btn(format!("Mainnet ({mainnet_count})"), "Mainnet"),
+                filter_btn(format!("Testnet ({testnet_count})"), "Testnet"),
+            ]
+            .spacing(2),
+        )
+        .padding(3)
+        .style(segmented_shell_style);
+
+        let custom_chain_form = container(
+            column![
+                row![
+                    lucide::plus().size(13).color(ACCENT_MINT_BRIGHT),
+                    text("Add / Edit Custom Network")
+                        .size(13)
+                        .color(TEXT_PRIMARY),
+                    Space::new().width(Length::Fill),
+                    text("Changes apply when you click Save Chain")
+                        .size(11)
+                        .color(TEXT_MUTED),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+                row![
+                    text_input("Slug (e.g. berachain)", &self.chain_slug_input)
+                        .style(input_style)
+                        .padding(8)
+                        .on_input(Message::ChainSlugChanged)
+                        .width(Length::Fixed(160.0)),
+                    text_input("Display Name", &self.chain_name_input)
+                        .style(input_style)
+                        .padding(8)
+                        .on_input(Message::ChainNameChanged)
+                        .width(Length::Fill),
+                    text_input("Chain ID", &self.chain_id_input)
+                        .style(input_style)
+                        .padding(8)
+                        .on_input(Message::ChainIdChanged)
+                        .width(Length::Fixed(110.0)),
+                    text_input("Symbol", &self.chain_symbol_input)
+                        .style(input_style)
+                        .padding(8)
+                        .on_input(Message::ChainSymbolChanged)
+                        .width(Length::Fixed(80.0)),
+                    pick_list(
+                        vec![
+                            "EVM".to_string(),
+                            "Solana".to_string(),
+                            "Bitcoin Ordinals".to_string(),
+                        ],
+                        Some(self.chain_family_input.clone()),
+                        Message::ChainFamilySelected,
+                    ),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                row![
+                    text_input("Default RPC URL", &self.chain_rpc_input)
+                        .style(input_style)
+                        .padding(8)
+                        .on_input(Message::ChainRpcChanged)
+                        .width(Length::Fill),
+                    text_input("WS URL (optional)", &self.chain_ws_input)
+                        .style(input_style)
+                        .padding(8)
+                        .on_input(Message::ChainWsChanged)
+                        .width(Length::Fill),
+                    text_input("Explorer URL", &self.chain_explorer_input)
+                        .style(input_style)
+                        .padding(8)
+                        .on_input(Message::ChainExplorerChanged)
+                        .width(Length::Fill),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                row![
+                    toggler(self.chain_is_testnet_input)
+                        .label("Mark this network as Testnet (form above)")
+                        .size(16)
+                        .text_size(12)
+                        .style(mint_toggler_style(false))
+                        .on_toggle(Message::ChainTestnetToggled),
+                    Space::new().width(Length::Fill),
+                    button(
+                        row![
+                            lucide::save()
+                                .size(13)
+                                .color(Color::from_rgb(0.02, 0.08, 0.06)),
+                            text("Save Chain").size(13),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([8, 14])
+                    .style(primary_button_style)
+                    .on_press(Message::SaveCustomChain),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(10),
+        )
+        .padding(14)
+        .width(Length::Fill)
+        .style(elevated_card_style);
+
         let mut chains_col = column![
             row![
                 lucide::globe().size(16).color(ACCENT_MINT_BRIGHT),
-                text(format!("Blockchain Networks ({})", self.chains.len()))
+                text(format!("Blockchain Networks ({total_chains})"))
                     .size(16)
                     .color(TEXT_PRIMARY),
                 Space::new().width(Length::Fill),
-                pick_list(
-                    vec![
-                        "All".to_string(),
-                        "Mainnet".to_string(),
-                        "Testnet".to_string(),
-                    ],
-                    Some(self.chain_filter.clone()),
-                    Message::ChainFilterSelected,
-                ),
+                filter_shell,
                 button(
                     row![
                         lucide::rotate_ccw().size(13).color(TEXT_PRIMARY),
@@ -8088,80 +8432,7 @@ impl MasterMintApp {
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            row![
-                text_input("Slug (e.g. berachain)", &self.chain_slug_input)
-                    .style(input_style)
-                    .padding(8)
-                    .on_input(Message::ChainSlugChanged)
-                    .width(Length::Fixed(160.0)),
-                text_input("Display Name", &self.chain_name_input)
-                    .style(input_style)
-                    .padding(8)
-                    .on_input(Message::ChainNameChanged)
-                    .width(Length::Fill),
-                text_input("Chain ID", &self.chain_id_input)
-                    .style(input_style)
-                    .padding(8)
-                    .on_input(Message::ChainIdChanged)
-                    .width(Length::Fixed(110.0)),
-                text_input("Symbol", &self.chain_symbol_input)
-                    .style(input_style)
-                    .padding(8)
-                    .on_input(Message::ChainSymbolChanged)
-                    .width(Length::Fixed(80.0)),
-                pick_list(
-                    vec![
-                        "EVM".to_string(),
-                        "Solana".to_string(),
-                        "Bitcoin Ordinals".to_string(),
-                    ],
-                    Some(self.chain_family_input.clone()),
-                    Message::ChainFamilySelected,
-                ),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            row![
-                text_input("Default RPC URL", &self.chain_rpc_input)
-                    .style(input_style)
-                    .padding(8)
-                    .on_input(Message::ChainRpcChanged)
-                    .width(Length::Fill),
-                text_input("WS URL (optional)", &self.chain_ws_input)
-                    .style(input_style)
-                    .padding(8)
-                    .on_input(Message::ChainWsChanged)
-                    .width(Length::Fill),
-                text_input("Explorer URL", &self.chain_explorer_input)
-                    .style(input_style)
-                    .padding(8)
-                    .on_input(Message::ChainExplorerChanged)
-                    .width(Length::Fill),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            row![
-                toggler(self.chain_is_testnet_input)
-                    .label("Testnet network")
-                    .style(mint_toggler_style(false))
-                    .on_toggle(Message::ChainTestnetToggled),
-                Space::new().width(Length::Fill),
-                button(
-                    row![
-                        lucide::save()
-                            .size(13)
-                            .color(Color::from_rgb(0.02, 0.08, 0.06)),
-                        text("Add / Update Chain").size(13),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .padding([8, 14])
-                .style(primary_button_style)
-                .on_press(Message::SaveCustomChain),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
+            custom_chain_form,
         ]
         .spacing(10);
 
@@ -8179,6 +8450,20 @@ impl MasterMintApp {
             } else {
                 ACCENT_MINT_BRIGHT
             };
+            let is_active = c.slug == self.selected_chain_slug;
+            let use_control: Element<'_, Message> = if is_active {
+                container(text("Active").size(11).color(ACCENT_MINT_BRIGHT))
+                    .padding([4, 10])
+                    .style(status_pill_style(ACCENT_MINT_BRIGHT))
+                    .into()
+            } else {
+                button(text("Use").size(12))
+                    .padding([5, 10])
+                    .style(secondary_button_style)
+                    .on_press(Message::SelectChain(c.slug.clone()))
+                    .into()
+            };
+
             chains_col = chains_col.push(
                 container(
                     row![
@@ -8207,6 +8492,7 @@ impl MasterMintApp {
                         ]
                         .spacing(3),
                         Space::new().width(Length::Fill),
+                        use_control,
                         button(
                             row![
                                 lucide::pencil().size(12).color(TEXT_PRIMARY),
@@ -9064,6 +9350,29 @@ impl MasterMintApp {
 
         page.push(tx_col).push(log_card).into()
     }
+}
+
+fn paired_chain_slug(current_slug: &str, want_testnet: bool) -> Option<String> {
+    let pair = match (current_slug, want_testnet) {
+        ("ethereum", true) => "sepolia",
+        ("sepolia", false) | ("holesky", false) | ("hoodi", false) => "ethereum",
+        ("base", true) => "base-sepolia",
+        ("base-sepolia", false) => "base",
+        ("arbitrum", true) => "arbitrum-sepolia",
+        ("arbitrum-sepolia", false) => "arbitrum",
+        ("bnb", true) => "bnb-testnet",
+        ("bnb-testnet", false) => "bnb",
+        ("robinhood", true) => "robinhood-testnet",
+        ("robinhood-testnet", false) => "robinhood",
+        ("monad", true) => "monad-testnet",
+        ("monad-testnet", false) => "monad",
+        ("solana", true) => "solana-devnet",
+        ("solana-devnet", false) => "solana",
+        ("bitcoin", true) => "btc-testnet",
+        ("btc-testnet", false) => "bitcoin",
+        _ => return None,
+    };
+    Some(pair.to_string())
 }
 
 fn open_external_url(url: &str) {
