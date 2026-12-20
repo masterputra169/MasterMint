@@ -365,6 +365,197 @@ pub struct TxStatusReport {
     pub minted_token_ids: Vec<String>,
 }
 
+/// On-chain NFT artwork & metadata preview resolved from a confirmed mint tx receipt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NftPreview {
+    pub tx_hash: String,
+    pub chain_id: u64,
+    pub chain_name: String,
+    pub nft_contract: String,
+    pub token_id: String,
+    pub collection_name: Option<String>,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub image_url: Option<String>,
+    pub image_bytes: Option<Vec<u8>>,
+    pub is_svg: bool,
+    pub attributes: Vec<(String, String)>,
+    pub explorer_tx_url: String,
+    pub explorer_nft_url: String,
+}
+
+const ERC721_TRANSFER_TOPIC_HEX: &str =
+    "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+const ERC1155_TRANSFER_SINGLE_TOPIC_HEX: &str =
+    "0xc3d58168c5ae7397731d063d5bbf3d657854427343f4c083240f7aacaa2d0f62";
+
+/// Extract the emitting NFT contract address from a tx receipt's ERC-721 `Transfer`
+/// or ERC-1155 `TransferSingle` mint log (zero `from` address).
+pub fn extract_minted_nft_contract(receipt: &serde_json::Value, token_id: &str) -> Option<String> {
+    let logs = receipt.get("logs").and_then(|v| v.as_array())?;
+    let want_dec = token_id.trim();
+    let mut first_mint_contract: Option<String> = None;
+
+    for log in logs {
+        let Some(addr) = log.get("address").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(topics) = log.get("topics").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let Some(topic0) = topics.first().and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let is_zero = |t: &str| {
+            let c = t.trim().trim_start_matches("0x");
+            c.len() == 64 && c.bytes().all(|b| b == b'0')
+        };
+
+        if topic0.eq_ignore_ascii_case(ERC721_TRANSFER_TOPIC_HEX) && topics.len() == 4 {
+            let from = topics[1].as_str().unwrap_or("");
+            if is_zero(from) {
+                if first_mint_contract.is_none() {
+                    first_mint_contract = Some(addr.to_string());
+                }
+                if let Some(id_hex) = topics[3].as_str()
+                    && let Ok(val) =
+                        u128::from_str_radix(id_hex.trim().trim_start_matches("0x"), 16)
+                    && val.to_string() == want_dec
+                {
+                    return Some(addr.to_string());
+                }
+            }
+        } else if topic0.eq_ignore_ascii_case(ERC1155_TRANSFER_SINGLE_TOPIC_HEX)
+            && topics.len() == 4
+        {
+            let from = topics[2].as_str().unwrap_or("");
+            if is_zero(from) {
+                if first_mint_contract.is_none() {
+                    first_mint_contract = Some(addr.to_string());
+                }
+                if let Some(data) = log.get("data").and_then(|d| d.as_str()) {
+                    let clean = data.trim().trim_start_matches("0x");
+                    if clean.len() >= 64
+                        && let Ok(val) = u128::from_str_radix(&clean[..64], 16)
+                        && val.to_string() == want_dec
+                    {
+                        return Some(addr.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    first_mint_contract
+}
+
+fn encode_token_id_word(token_id: &str) -> anyhow::Result<String> {
+    let trimmed = token_id.trim();
+    if let Ok(v) = trimmed.parse::<u128>() {
+        return Ok(format!("{v:064x}"));
+    }
+    let clean = trimmed.strip_prefix("0x").unwrap_or(trimmed);
+    if !clean.is_empty() && clean.len() <= 64 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(format!("{clean:0>64}"));
+    }
+    bail!("invalid token ID `{token_id}`")
+}
+
+async fn fetch_nft_metadata_json(
+    http: &reqwest::Client,
+    raw_uri: &str,
+    token_id_u64: u64,
+) -> anyhow::Result<serde_json::Value> {
+    use base64::Engine as _;
+    let trimmed = raw_uri.trim();
+    if let Some(b64) = trimmed
+        .strip_prefix("data:application/json;base64,")
+        .or_else(|| trimmed.strip_prefix("data:application/json;charset=utf-8;base64,"))
+    {
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .context("invalid base64 metadata URI")?;
+        return serde_json::from_slice(&decoded).context("invalid JSON in base64 tokenURI");
+    }
+    if let Some(inline) = trimmed
+        .strip_prefix("data:application/json;utf8,")
+        .or_else(|| trimmed.strip_prefix("data:application/json;charset=utf-8,"))
+        .or_else(|| trimmed.strip_prefix("data:application/json,"))
+    {
+        return serde_json::from_str(inline).context("invalid inline JSON tokenURI");
+    }
+
+    let url = rarity::resolve_metadata_url(raw_uri, token_id_u64, rarity::DEFAULT_IPFS_GATEWAY);
+    let resp = http
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("failed to fetch NFT metadata from {url}"))?
+        .error_for_status()
+        .with_context(|| format!("NFT metadata HTTP error from {url}"))?;
+    resp.json()
+        .await
+        .with_context(|| format!("invalid NFT metadata JSON at {url}"))
+}
+
+/// Decode `data:image/...` URIs (base64 SVG/PNG/JPEG/WebP or raw UTF-8 SVG).
+pub fn decode_data_image_uri(uri: &str) -> Option<(Vec<u8>, bool)> {
+    use base64::Engine as _;
+    let trimmed = uri.trim();
+    if !trimmed.starts_with("data:image/") {
+        return None;
+    }
+    let (header, body) = trimmed.split_once(',')?;
+    let header_lower = header.to_ascii_lowercase();
+    let is_svg = header_lower.contains("svg");
+    if header_lower.ends_with(";base64") {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(body.trim())
+            .ok()?;
+        Some((bytes, is_svg))
+    } else if is_svg {
+        Some((body.as_bytes().to_vec(), true))
+    } else {
+        None
+    }
+}
+
+async fn fetch_image_bytes_capped(
+    http: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+) -> Option<(Vec<u8>, bool)> {
+    let resp = http.get(url).send().await.ok()?.error_for_status().ok()?;
+    let ct = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if let Some(len) = resp.content_length()
+        && len as usize > max_bytes
+    {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.is_empty() || bytes.len() > max_bytes {
+        return None;
+    }
+    let is_svg = ct.contains("svg")
+        || url
+            .to_ascii_lowercase()
+            .split('?')
+            .next()
+            .is_some_and(|p| p.ends_with(".svg"))
+        || {
+            let head = std::str::from_utf8(&bytes[..bytes.len().min(64)])
+                .unwrap_or("")
+                .trim_start();
+            head.starts_with("<svg") || head.starts_with("<?xml")
+        };
+    Some((bytes.to_vec(), is_svg))
+}
+
 type GasCache = Arc<RwLock<HashMap<(u64, String), (Instant, GasQuoteReport)>>>;
 type NonceCache = Arc<RwLock<HashMap<(u64, String), (Instant, u64)>>>;
 type ChainsCache = Arc<RwLock<Option<(Instant, Vec<ChainConfig>)>>>;
@@ -4189,6 +4380,172 @@ impl MasterMintEngine {
         })
     }
 
+    /// Loads on-chain NFT metadata and artwork preview for a confirmed mint transaction.
+    /// Automatically resolves the real ERC-721 / ERC-1155 contract from the receipt's
+    /// `Transfer` / `TransferSingle` logs (so SeaDrop and router mints resolve properly).
+    pub async fn preview_minted_nft(
+        &self,
+        chain_id: u64,
+        tx_hash: &str,
+        token_id: &str,
+    ) -> anyhow::Result<NftPreview> {
+        let pool = self.rpc_pool(chain_id).await?;
+        let receipt = pool
+            .transaction_receipt(tx_hash)
+            .await?
+            .ok_or_else(|| anyhow!("transaction receipt not found yet for {tx_hash}"))?;
+
+        let nft_contract = extract_minted_nft_contract(&receipt, token_id)
+            .or_else(|| {
+                receipt
+                    .get("to")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            })
+            .ok_or_else(|| anyhow!("could not determine NFT contract from tx receipt logs"))?;
+
+        let chain_cfg = self.resolve_chain_by_id(chain_id).await;
+        let chain_name = chain_cfg
+            .as_ref()
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| format!("Chain {chain_id}"));
+        let configured_explorer = chain_cfg.as_ref().map(|c| c.explorer_url.as_str());
+        let explorer_tx_url =
+            ChainRegistry::explorer_tx_url(chain_id, tx_hash, configured_explorer);
+        let explorer_nft_url =
+            ChainRegistry::explorer_nft_url(chain_id, &nft_contract, token_id, configured_explorer);
+
+        let token_word = encode_token_id_word(token_id)?;
+        let token_uri_call = format!("0xc87b56dd{token_word}");
+        let erc1155_uri_call = format!("0x0e89341c{token_word}");
+
+        let (uri_721_res, name_res) = tokio::join!(
+            pool.eth_call(&nft_contract, &token_uri_call),
+            pool.eth_call(&nft_contract, "0x06fdde03"),
+        );
+
+        let collection_name = name_res
+            .ok()
+            .and_then(|raw| rarity::decode_abi_string(&raw))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let mut token_uri = uri_721_res
+            .ok()
+            .and_then(|raw| rarity::decode_abi_string(&raw))
+            .filter(|s| !s.trim().is_empty());
+
+        if token_uri.is_none()
+            && let Ok(raw_1155) = pool.eth_call(&nft_contract, &erc1155_uri_call).await
+        {
+            token_uri = rarity::decode_abi_string(&raw_1155).filter(|s| !s.trim().is_empty());
+        }
+
+        let Some(raw_uri) = token_uri else {
+            return Ok(NftPreview {
+                tx_hash: tx_hash.to_string(),
+                chain_id,
+                chain_name,
+                nft_contract,
+                token_id: token_id.to_string(),
+                collection_name,
+                name: Some(format!("Token #{token_id}")),
+                description: Some(
+                    "Contract did not return a tokenURI / uri value yet (may be unrevealed or non-standard metadata)."
+                        .to_string(),
+                ),
+                image_url: None,
+                image_bytes: None,
+                is_svg: false,
+                attributes: Vec::new(),
+                explorer_tx_url,
+                explorer_nft_url,
+            });
+        };
+
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_default();
+
+        let token_id_u64 = token_id.trim().parse::<u64>().unwrap_or(0);
+        let meta_json = fetch_nft_metadata_json(&http, &raw_uri, token_id_u64).await?;
+
+        let name = meta_json
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let description = meta_json
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let raw_image = meta_json
+            .get("image")
+            .or_else(|| meta_json.get("image_url"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let mut attributes = Vec::new();
+        if let Some(arr) = meta_json.get("attributes").and_then(|v| v.as_array()) {
+            for item in arr {
+                let Some(tt) = item
+                    .get("trait_type")
+                    .or_else(|| item.get("type"))
+                    .and_then(|v| v.as_str())
+                else {
+                    continue;
+                };
+                let val_str = match item.get("value") {
+                    Some(serde_json::Value::String(s)) => s.clone(),
+                    Some(serde_json::Value::Number(n)) => n.to_string(),
+                    Some(serde_json::Value::Bool(b)) => b.to_string(),
+                    _ => continue,
+                };
+                attributes.push((tt.trim().to_string(), val_str.trim().to_string()));
+            }
+        }
+
+        let (resolved_image_url, image_bytes, is_svg) = match raw_image {
+            Some(img) => {
+                if let Some((bytes, svg)) = decode_data_image_uri(&img) {
+                    (None, Some(bytes), svg)
+                } else {
+                    let url = rarity::resolve_metadata_url(
+                        &img,
+                        token_id_u64,
+                        rarity::DEFAULT_IPFS_GATEWAY,
+                    );
+                    let fetched = fetch_image_bytes_capped(&http, &url, 5 * 1024 * 1024).await;
+                    match fetched {
+                        Some((bytes, svg)) => (Some(url), Some(bytes), svg),
+                        None => (Some(url), None, false),
+                    }
+                }
+            }
+            None => (None, None, false),
+        };
+
+        Ok(NftPreview {
+            tx_hash: tx_hash.to_string(),
+            chain_id,
+            chain_name,
+            nft_contract,
+            token_id: token_id.to_string(),
+            collection_name,
+            name,
+            description,
+            image_url: resolved_image_url,
+            image_bytes,
+            is_svg,
+            attributes,
+            explorer_tx_url,
+            explorer_nft_url,
+        })
+    }
+
     pub async fn cancel_tx(
         &self,
         tx_hash: &str,
@@ -5253,5 +5610,58 @@ mod tests {
             "expected ultra-fast mock dispatch, got {}ms",
             report.elapsed_ms
         );
+    }
+
+    #[test]
+    fn extract_nft_contract_from_seadrop_receipt_and_explorer_urls() {
+        let receipt = serde_json::json!({
+            "to": "0x00005ea00ac477b1030ce78506496e8c2de24bf5",
+            "logs": [
+                {
+                    "address": "0x2182a3f75c9a3839368070f481c7d41d460041cb",
+                    "topics": [
+                        "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                        "0x0000000000000000000000000000000000000000000000000000000000000000",
+                        "0x000000000000000000000000ff1cdce8d03d2b7292e53d137d68f108365dd2b3",
+                        "0x0000000000000000000000000000000000000000000000000000000000000003"
+                    ],
+                    "data": "0x"
+                }
+            ]
+        });
+        assert_eq!(
+            extract_minted_nft_contract(&receipt, "3").as_deref(),
+            Some("0x2182a3f75c9a3839368070f481c7d41d460041cb")
+        );
+
+        // Even if configured explorer wrongly points at Ethereum mainnet etherscan.io,
+        // Base Sepolia (84532) must resolve to sepolia.basescan.org.
+        assert_eq!(
+            ChainRegistry::explorer_tx_url(84532, "0xabc", Some("https://etherscan.io")),
+            "https://sepolia.basescan.org/tx/0xabc"
+        );
+        assert_eq!(
+            ChainRegistry::explorer_nft_url(84532, "0x2182", "3", None),
+            "https://sepolia.basescan.org/nft/0x2182/3"
+        );
+        assert_eq!(
+            ChainRegistry::explorer_tx_url(502, "sig123", None),
+            "https://solscan.io/tx/sig123?cluster=devnet"
+        );
+        assert_eq!(
+            ChainRegistry::explorer_tx_url(97, "0xdef", None),
+            "https://testnet.bscscan.com/tx/0xdef"
+        );
+
+        // Verify base64 SVG data URI decoding.
+        use base64::Engine as _;
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"#;
+        let uri = format!(
+            "data:image/svg+xml;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(svg)
+        );
+        let (decoded, is_svg) = decode_data_image_uri(&uri).unwrap();
+        assert!(is_svg);
+        assert_eq!(std::str::from_utf8(&decoded).unwrap(), svg);
     }
 }

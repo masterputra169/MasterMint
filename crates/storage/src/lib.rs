@@ -132,8 +132,8 @@ impl Storage {
             .await?;
         let storage = Self { pool };
         storage.migrate().await?;
-        storage.seed_default_chains_if_empty().await?;
-        storage.seed_default_rpcs_if_empty().await?;
+        storage.seed_missing_default_chains().await?;
+        storage.seed_missing_default_rpcs().await?;
         storage.repair_dead_default_rpcs().await?;
         Ok(storage)
     }
@@ -148,7 +148,7 @@ impl Storage {
             .await?;
         let storage = Self { pool };
         storage.migrate().await?;
-        storage.seed_default_chains_if_empty().await?;
+        storage.seed_missing_default_chains().await?;
         Ok(storage)
     }
 
@@ -255,13 +255,49 @@ impl Storage {
         Ok(())
     }
 
-    async fn seed_default_chains_if_empty(&self) -> StorageResult<()> {
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chains")
-            .fetch_one(&self.pool)
-            .await?;
-        if count == 0 {
+    /// Seeds any newly added built-in chains into existing DBs and backfills
+    /// empty or erroneous `etherscan.io` explorer URLs for non-mainnet chains.
+    async fn seed_missing_default_chains(&self) -> StorageResult<()> {
+        let existing = self.list_chains().await?;
+        if existing.is_empty() {
             for (idx, chain) in ChainRegistry::builtin_chains().into_iter().enumerate() {
                 self.upsert_chain_with_order(&chain, idx as i64).await?;
+            }
+            return Ok(());
+        }
+
+        // 1. Backfill empty or wrong etherscan.io explorer URLs on existing chains.
+        for mut chain in existing.clone() {
+            let trimmed = chain.explorer_url.trim().trim_end_matches('/');
+            let wrong_eth = chain.chain_id != 1
+                && (trimmed.eq_ignore_ascii_case("https://etherscan.io")
+                    || trimmed.eq_ignore_ascii_case("http://etherscan.io"));
+            if trimmed.is_empty() || wrong_eth {
+                let canonical = ChainRegistry::explorer_base_url(chain.chain_id, None);
+                if canonical != trimmed {
+                    chain.explorer_url = canonical;
+                    self.upsert_chain(&chain).await?;
+                }
+            }
+        }
+
+        // 2. Insert any built-in chains missing by slug and chain_id.
+        let existing_slugs: std::collections::HashSet<String> = existing
+            .iter()
+            .map(|c| c.slug.trim().to_ascii_lowercase())
+            .collect();
+        let existing_ids: std::collections::HashSet<u64> =
+            existing.iter().map(|c| c.chain_id).collect();
+        let max_order: Option<i64> = sqlx::query_scalar("SELECT MAX(sort_order) FROM chains")
+            .fetch_one(&self.pool)
+            .await?;
+        let mut next_order = max_order.unwrap_or(0) + 1;
+
+        for chain in ChainRegistry::builtin_chains() {
+            let slug = chain.slug.trim().to_ascii_lowercase();
+            if !existing_slugs.contains(&slug) && !existing_ids.contains(&chain.chain_id) {
+                self.upsert_chain_with_order(&chain, next_order).await?;
+                next_order += 1;
             }
         }
         Ok(())
@@ -340,27 +376,28 @@ impl Storage {
         sqlx::query("DELETE FROM chains")
             .execute(&self.pool)
             .await?;
-        self.seed_default_chains_if_empty().await
+        self.seed_missing_default_chains().await
     }
 
-    async fn seed_default_rpcs_if_empty(&self) -> StorageResult<()> {
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rpc_endpoints")
-            .fetch_one(&self.pool)
-            .await?;
-        if count == 0 {
-            for chain in ChainRegistry::builtin_chains() {
-                let profile = RpcEndpointProfile {
-                    id: Uuid::new_v4(),
-                    chain_id: chain.chain_id,
-                    label: format!("{} (Public)", chain.name),
-                    http_url: chain.default_rpc_url,
-                    ws_url: chain.default_ws_url,
-                    priority: 10,
-                    enabled: true,
-                    last_latency_ms: None,
-                };
-                self.upsert_rpc(&profile).await?;
+    async fn seed_missing_default_rpcs(&self) -> StorageResult<()> {
+        let existing = self.list_rpcs(None).await?;
+        let existing_chain_ids: std::collections::HashSet<u64> =
+            existing.iter().map(|r| r.chain_id).collect();
+        for chain in ChainRegistry::builtin_chains() {
+            if existing_chain_ids.contains(&chain.chain_id) {
+                continue;
             }
+            let profile = RpcEndpointProfile {
+                id: Uuid::new_v4(),
+                chain_id: chain.chain_id,
+                label: format!("{} (Public)", chain.name),
+                http_url: chain.default_rpc_url,
+                ws_url: chain.default_ws_url,
+                priority: 10,
+                enabled: true,
+                last_latency_ms: None,
+            };
+            self.upsert_rpc(&profile).await?;
         }
         Ok(())
     }
@@ -1056,5 +1093,32 @@ mod tests {
             repaired_rpcs[0].http_url,
             "https://ethereum-rpc.publicnode.com"
         );
+    }
+
+    #[tokio::test]
+    async fn seed_missing_default_chains_adds_new_testnets_and_fixes_explorer() {
+        let store = Storage::open_in_memory().await.unwrap();
+        // Simulate an older DB that lacked new default testnets and had wrong explorer on 84532.
+        store.delete_chain("bnb-testnet").await.unwrap();
+        store.delete_chain("polygon-amoy").await.unwrap();
+        let mut stale_base_sep = ChainRegistry::resolve("base-sepolia").unwrap();
+        stale_base_sep.explorer_url = "https://etherscan.io".to_string();
+        store.upsert_chain(&stale_base_sep).await.unwrap();
+
+        store.seed_missing_default_chains().await.unwrap();
+
+        let chains = store.list_chains().await.unwrap();
+        assert!(
+            chains
+                .iter()
+                .any(|c| c.slug == "bnb-testnet" && c.chain_id == 97)
+        );
+        assert!(
+            chains
+                .iter()
+                .any(|c| c.slug == "polygon-amoy" && c.chain_id == 80002)
+        );
+        let fixed_base_sep = chains.iter().find(|c| c.chain_id == 84532).unwrap();
+        assert_eq!(fixed_base_sep.explorer_url, "https://sepolia.basescan.org");
     }
 }

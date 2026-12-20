@@ -3,7 +3,7 @@
 mod charts;
 mod theme;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,8 +21,9 @@ use engine::solana_mint::{
 };
 use engine::{
     ApprovalMatrixReport, BackrunReport, BackrunRequest, EligibilityReport, GasQuoteReport,
-    MasterMintEngine, MintExecutionReport, MintExecutionRequest, NftSweepRequest,
-    OPENSEA_CONDUIT_ADDRESS, PortfolioPnlReport, UpdateCheckResult, WalletBalanceReport,
+    MasterMintEngine, MintExecutionReport, MintExecutionRequest, NftPreview, NftSweepRequest,
+    OPENSEA_CONDUIT_ADDRESS, PortfolioPnlReport, TxStatusReport, UpdateCheckResult,
+    WalletBalanceReport,
 };
 use iced::keyboard;
 use iced::widget::{
@@ -35,7 +36,7 @@ use iced_fonts::lucide;
 use iced_toaster::{ToastId, ToastLevel, Toaster, toast, toaster};
 use mastermint_core::{
     CallArg, ChainConfig, ChainFamily, ChainRegistry, GasStrategy, MevMode, MintConfig, MintTarget,
-    RpcEndpointProfile, TargetStatus, TriggerMode, TxRecord, format_eth, parse_wei,
+    RpcEndpointProfile, TargetStatus, TriggerMode, TxRecord, TxStatus, format_eth, parse_wei,
 };
 use rpc::EndpointHealth;
 use secrecy::{ExposeSecret, SecretString};
@@ -261,6 +262,12 @@ enum Message {
     SpeedupTx(String),
     CancelTx(String),
     OpenTxInExplorer(u64, String),
+    OpenUrl(String),
+    LiveTxSyncLoaded(Option<(Vec<TxRecord>, PortfolioPnlReport)>),
+    AutoTxStatusResult(String, Result<TxStatusReport, String>),
+    PreviewNft(u64, String, String),
+    NftPreviewLoaded(Result<Box<NftPreview>, String>),
+    CloseNftPreview,
 
     // Artemis Backrun
     BackrunDeployerChanged(String),
@@ -541,6 +548,12 @@ struct MasterMintApp {
     simple_status_msg: String,
     simple_dry_run_ok: Option<bool>,
     simple_last_tx_summary: Option<String>,
+
+    // Real-time tx sync & NFT Preview
+    polling_txs: HashSet<String>,
+    active_nft_preview: Option<NftPreview>,
+    loading_nft_preview: bool,
+    nft_preview_error: Option<String>,
 }
 
 impl MasterMintApp {
@@ -696,6 +709,11 @@ impl MasterMintApp {
             simple_status_msg: "Start with Step 1: unlock your wallet vault.".to_string(),
             simple_dry_run_ok: None,
             simple_last_tx_summary: None,
+
+            polling_txs: HashSet::new(),
+            active_nft_preview: None,
+            loading_nft_preview: false,
+            nft_preview_error: None,
         };
 
         let init_task = Task::perform(
@@ -2386,19 +2404,128 @@ impl MasterMintApp {
                 )
             }
             Message::OpenTxInExplorer(chain_id, hash) => {
-                let base = self
+                let configured = self
                     .chains
                     .iter()
                     .find(|c| c.chain_id == chain_id)
-                    .map(|c| c.explorer_url.trim_end_matches('/').to_string())
-                    .filter(|u| !u.is_empty())
-                    .unwrap_or_else(|| "https://etherscan.io".to_string());
-                let url = format!("{base}/tx/{hash}");
-                #[cfg(target_os = "windows")]
-                let _ = std::process::Command::new("cmd")
-                    .args(["/C", "start", "", &url])
-                    .spawn();
+                    .map(|c| c.explorer_url.as_str());
+                let url = ChainRegistry::explorer_tx_url(chain_id, &hash, configured);
+                open_external_url(&url);
                 self.status_banner = format!("Opened {url}");
+                Task::none()
+            }
+            Message::OpenUrl(url) => {
+                open_external_url(&url);
+                self.status_banner = format!("Opened {url}");
+                Task::none()
+            }
+            Message::LiveTxSyncLoaded(Some((txs, pnl))) => {
+                let prev_count = self.txs.len();
+                self.txs = txs;
+                self.pnl = Some(pnl);
+                // Keep Simple Mode clean if a newly synced confirmed tx arrived.
+                if self.txs.len() > prev_count && prev_count > 0 {
+                    let newest = &self.txs[0];
+                    self.push_log(format!(
+                        "Live sync detected tx {} ({:?}) on {}",
+                        short_addr(&newest.tx_hash),
+                        newest.status,
+                        self.chain_display_name(newest.chain_id)
+                    ));
+                }
+                Task::none()
+            }
+            Message::LiveTxSyncLoaded(None) => Task::none(),
+            Message::AutoTxStatusResult(hash, res) => {
+                self.polling_txs.remove(&hash);
+                match res {
+                    Ok(st) if st.status != TxStatus::Pending => {
+                        let msg = format!(
+                            "Tx {} => {:?} (tokens: {:?})",
+                            short_addr(&st.tx_hash),
+                            st.status,
+                            st.minted_token_ids
+                        );
+                        self.status_banner = msg.clone();
+                        self.push_log(msg.clone());
+                        let level = if st.status == TxStatus::Confirmed {
+                            ToastLevel::Success
+                        } else {
+                            ToastLevel::Error
+                        };
+                        let title = if st.status == TxStatus::Confirmed {
+                            "Tx Confirmed"
+                        } else {
+                            "Tx Failed"
+                        };
+                        self.push_toast(level, title, msg);
+                        if let Some(engine) = self.engine.clone() {
+                            return Task::perform(
+                                async move {
+                                    let txs = engine.storage().list_txs(50).await.ok()?;
+                                    let pnl = engine.portfolio_pnl().await.ok()?;
+                                    Some((txs, pnl))
+                                },
+                                |opt| match opt {
+                                    Some(pair) => Message::LiveTxSyncLoaded(Some(pair)),
+                                    None => Message::RefreshAll,
+                                },
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                Task::none()
+            }
+            Message::PreviewNft(chain_id, tx_hash, token_id) => {
+                let Some(engine) = self.engine.clone() else {
+                    return Task::none();
+                };
+                self.loading_nft_preview = true;
+                self.nft_preview_error = None;
+                self.active_nft_preview = None;
+                self.status_banner = format!(
+                    "Loading NFT preview for Token #{token_id} on {}...",
+                    self.chain_display_name(chain_id)
+                );
+                Task::perform(
+                    async move {
+                        engine
+                            .preview_minted_nft(chain_id, &tx_hash, &token_id)
+                            .await
+                            .map(Box::new)
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::NftPreviewLoaded,
+                )
+            }
+            Message::NftPreviewLoaded(Ok(preview)) => {
+                self.loading_nft_preview = false;
+                self.nft_preview_error = None;
+                let title = preview
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("Token #{}", preview.token_id));
+                self.status_banner =
+                    format!("Loaded NFT preview: {title} ({})", preview.chain_name);
+                self.push_log(format!(
+                    "NFT preview loaded: {title} [{} #{}]",
+                    preview.nft_contract, preview.token_id
+                ));
+                self.active_nft_preview = Some(*preview);
+                Task::none()
+            }
+            Message::NftPreviewLoaded(Err(err)) => {
+                self.loading_nft_preview = false;
+                self.nft_preview_error = Some(err.clone());
+                self.status_banner = format!("NFT preview error: {err}");
+                self.push_log(format!("ERROR loading NFT preview: {err}"));
+                Task::none()
+            }
+            Message::CloseNftPreview => {
+                self.active_nft_preview = None;
+                self.nft_preview_error = None;
+                self.loading_nft_preview = false;
                 Task::none()
             }
             // Artemis Mempool Backrun
@@ -3895,10 +4022,54 @@ impl MasterMintApp {
             Message::Tick => {
                 self.toaster.dismiss_expired();
                 self.tick_counter = self.tick_counter.wrapping_add(1);
-                if self.engine.is_some() && self.tick_counter.is_multiple_of(20) {
-                    return Task::done(Message::RefreshGas);
+                let Some(engine) = self.engine.clone() else {
+                    return Task::none();
+                };
+
+                let mut tasks: Vec<Task<Message>> = Vec::new();
+
+                // 1. Auto-poll on-chain receipts for every Pending tx (max 6 concurrent).
+                for tx in &self.txs {
+                    if self.polling_txs.len() >= 6 {
+                        break;
+                    }
+                    if tx.status == TxStatus::Pending && !self.polling_txs.contains(&tx.tx_hash) {
+                        self.polling_txs.insert(tx.tx_hash.clone());
+                        let eng = engine.clone();
+                        let chain_id = tx.chain_id;
+                        let hash = tx.tx_hash.clone();
+                        let hash_cb = hash.clone();
+                        tasks.push(Task::perform(
+                            async move {
+                                eng.tx_status(chain_id, &hash)
+                                    .await
+                                    .map_err(|e| e.to_string())
+                            },
+                            move |res| Message::AutoTxStatusResult(hash_cb.clone(), res),
+                        ));
+                    }
                 }
-                Task::none()
+
+                // 2. Silently sync tx history + PnL from SQLite every 2s so CLI /
+                //    background sniper transactions appear live in the GUI.
+                if self.tick_counter.is_multiple_of(2) {
+                    let eng = engine.clone();
+                    tasks.push(Task::perform(
+                        async move {
+                            let txs = eng.storage().list_txs(50).await.ok()?;
+                            let pnl = eng.portfolio_pnl().await.ok()?;
+                            Some((txs, pnl))
+                        },
+                        Message::LiveTxSyncLoaded,
+                    ));
+                }
+
+                // 3. Refresh gas oracle every 20s.
+                if self.tick_counter.is_multiple_of(20) {
+                    tasks.push(Task::done(Message::RefreshGas));
+                }
+
+                Task::batch(tasks)
             }
             Message::ClearLogs => {
                 self.logs.clear();
@@ -8328,8 +8499,256 @@ impl MasterMintApp {
         .into()
     }
 
+    fn chain_display_name(&self, chain_id: u64) -> String {
+        self.chains
+            .iter()
+            .find(|c| c.chain_id == chain_id)
+            .map(|c| c.name.clone())
+            .or_else(|| ChainRegistry::by_id(chain_id).map(|c| c.name))
+            .unwrap_or_else(|| format!("Chain {chain_id}"))
+    }
+
+    fn view_nft_preview_card(&self) -> Option<Element<'_, Message>> {
+        if self.loading_nft_preview {
+            return Some(
+                container(
+                    row![
+                        Spinner::new()
+                            .width(Length::Fixed(18.0))
+                            .height(Length::Fixed(18.0)),
+                        text("Fetching on-chain metadata & artwork preview...")
+                            .size(13)
+                            .color(TEXT_SECONDARY),
+                        Space::new().width(Length::Fill),
+                        button("Close")
+                            .padding([5, 10])
+                            .style(secondary_button_style)
+                            .on_press(Message::CloseNftPreview),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .padding(18)
+                .width(Length::Fill)
+                .style(card_style)
+                .into(),
+            );
+        }
+
+        if let Some(err) = &self.nft_preview_error {
+            return Some(
+                container(
+                    row![
+                        lucide::circle_alert().size(16).color(SEMANTIC_RED),
+                        text(format!("Could not load NFT preview: {err}"))
+                            .size(13)
+                            .color(SEMANTIC_RED),
+                        Space::new().width(Length::Fill),
+                        button("Close")
+                            .padding([5, 10])
+                            .style(secondary_button_style)
+                            .on_press(Message::CloseNftPreview),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .padding(18)
+                .width(Length::Fill)
+                .style(alert_card_style(SEMANTIC_RED))
+                .into(),
+            );
+        }
+
+        let preview = self.active_nft_preview.as_ref()?;
+        let media: Element<'_, Message> = if let Some(bytes) = &preview.image_bytes {
+            if preview.is_svg {
+                container(
+                    svg(svg::Handle::from_memory(bytes.clone()))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .content_fit(iced::ContentFit::Contain),
+                )
+                .width(Length::Fixed(210.0))
+                .height(Length::Fixed(210.0))
+                .padding(6)
+                .style(elevated_card_style)
+                .clip(true)
+                .into()
+            } else {
+                container(
+                    image(image::Handle::from_bytes(bytes.clone()))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .content_fit(iced::ContentFit::Contain),
+                )
+                .width(Length::Fixed(210.0))
+                .height(Length::Fixed(210.0))
+                .padding(6)
+                .style(elevated_card_style)
+                .clip(true)
+                .into()
+            }
+        } else {
+            container(
+                column![
+                    lucide::image().size(34).color(TEXT_MUTED),
+                    text("No image preview").size(12).color(TEXT_MUTED),
+                ]
+                .spacing(6)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fixed(210.0))
+            .height(Length::Fixed(210.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(elevated_card_style)
+            .into()
+        };
+
+        let title = preview
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("Token #{}", preview.token_id));
+        let collection = preview
+            .collection_name
+            .clone()
+            .unwrap_or_else(|| short_addr(&preview.nft_contract));
+
+        let mut meta_col = column![
+            row![
+                container(
+                    text(format!("#{}", preview.token_id))
+                        .size(11)
+                        .color(ACCENT_MINT_BRIGHT),
+                )
+                .padding([3, 8])
+                .style(status_pill_style(ACCENT_MINT_BRIGHT)),
+                container(
+                    text(format!("{} · {}", preview.chain_name, preview.chain_id))
+                        .size(11)
+                        .color(SEMANTIC_BLUE),
+                )
+                .padding([3, 8])
+                .style(status_pill_style(SEMANTIC_BLUE)),
+                Space::new().width(Length::Fill),
+                button(
+                    row![
+                        lucide::x().size(13).color(TEXT_PRIMARY),
+                        text("Close").size(12)
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 10])
+                .style(secondary_button_style)
+                .on_press(Message::CloseNftPreview),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(title).size(20).color(TEXT_PRIMARY),
+            text(format!(
+                "Collection: {collection}  ·  Contract: {}",
+                preview.nft_contract
+            ))
+            .size(12)
+            .color(TEXT_SECONDARY),
+        ]
+        .spacing(8);
+
+        if let Some(desc) = &preview.description {
+            let trimmed = if desc.chars().count() > 260 {
+                let s: String = desc.chars().take(260).collect();
+                format!("{s}…")
+            } else {
+                desc.clone()
+            };
+            meta_col = meta_col.push(text(trimmed).size(12).color(TEXT_MUTED));
+        }
+
+        if !preview.attributes.is_empty() {
+            let mut attr_row = row![].spacing(6);
+            for (k, v) in preview.attributes.iter().take(12) {
+                attr_row = attr_row.push(
+                    container(
+                        column![
+                            text(k).size(10).color(TEXT_MUTED),
+                            text(v).size(12).color(TEXT_PRIMARY),
+                        ]
+                        .spacing(2),
+                    )
+                    .padding([6, 10])
+                    .style(elevated_card_style),
+                );
+            }
+            meta_col = meta_col.push(attr_row.wrap());
+        }
+
+        let mut action_row = row![
+            button(
+                row![
+                    lucide::external_link()
+                        .size(12)
+                        .color(Color::from_rgb(0.03, 0.09, 0.07)),
+                    text("View NFT on Explorer").size(12),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .padding([7, 12])
+            .style(primary_button_style)
+            .on_press(Message::OpenUrl(preview.explorer_nft_url.clone())),
+            button(
+                row![
+                    lucide::receipt().size(12).color(TEXT_PRIMARY),
+                    text("View Tx").size(12),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .padding([7, 12])
+            .style(secondary_button_style)
+            .on_press(Message::OpenUrl(preview.explorer_tx_url.clone())),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if let Some(img_url) = &preview.image_url {
+            action_row = action_row.push(
+                button(
+                    row![
+                        lucide::image().size(12).color(TEXT_PRIMARY),
+                        text("Open Image").size(12),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .padding([7, 12])
+                .style(secondary_button_style)
+                .on_press(Message::OpenUrl(img_url.clone())),
+            );
+        }
+
+        meta_col = meta_col.push(action_row);
+
+        Some(
+            container(
+                row![media, meta_col.width(Length::Fill)]
+                    .spacing(18)
+                    .align_y(Alignment::Start),
+            )
+            .padding(18)
+            .width(Length::Fill)
+            .style(card_style)
+            .into(),
+        )
+    }
+
     fn view_console(&self) -> Element<'_, Message> {
         let mut page = column![].spacing(16);
+
+        if let Some(preview_card) = self.view_nft_preview_card() {
+            page = page.push(preview_card);
+        }
 
         if let Some(report) = &self.last_mint_report {
             let ok_cnt = report.outcomes.iter().filter(|o| o.error.is_none()).count();
@@ -8413,12 +8832,50 @@ impl MasterMintApp {
             );
         }
 
+        let pending_count = self
+            .txs
+            .iter()
+            .filter(|t| t.status == TxStatus::Pending)
+            .count();
+        let sync_label = if pending_count > 0 {
+            format!("Live Sync · {pending_count} pending")
+        } else {
+            "Live Sync".to_string()
+        };
+        let sync_color = if pending_count > 0 {
+            SEMANTIC_AMBER
+        } else {
+            ACCENT_MINT_BRIGHT
+        };
+
         let mut tx_col = column![
             row![
                 lucide::receipt().size(16).color(TEXT_SECONDARY),
                 text("Transaction History & RBF Controls")
                     .size(16)
                     .color(TEXT_PRIMARY),
+                container(
+                    row![
+                        container(Space::new().width(6).height(6)).style(dot_style(sync_color)),
+                        text(sync_label).size(11).color(sync_color),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .padding([3, 8])
+                .style(status_pill_style(sync_color)),
+                Space::new().width(Length::Fill),
+                button(
+                    row![
+                        lucide::refresh_cw().size(12).color(TEXT_PRIMARY),
+                        text("Refresh").size(12),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 10])
+                .style(secondary_button_style)
+                .on_press(Message::RefreshAll),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -8439,16 +8896,95 @@ impl MasterMintApp {
         } else {
             for tx in &self.txs {
                 let st_str = format!("{:?}", tx.status);
-                let st_color = match st_str.as_str() {
-                    "Confirmed" => ACCENT_MINT_BRIGHT,
-                    "Failed" | "Reverted" => SEMANTIC_RED,
+                let st_color = match tx.status {
+                    TxStatus::Confirmed => ACCENT_MINT_BRIGHT,
+                    TxStatus::Failed => SEMANTIC_RED,
                     _ => SEMANTIC_AMBER,
                 };
+                let chain_name = self.chain_display_name(tx.chain_id);
                 let err_line = tx
                     .error_message
                     .as_deref()
                     .map(|e| format!("  ·  Reason: {}", humanize_revert_reason(e)))
                     .unwrap_or_default();
+
+                let mut actions = row![].spacing(8).align_y(Alignment::Center);
+
+                if tx.status == TxStatus::Confirmed && !tx.minted_token_ids.is_empty() {
+                    if tx.minted_token_ids.len() == 1 {
+                        let tid = tx.minted_token_ids[0].clone();
+                        actions = actions.push(
+                            button(
+                                row![
+                                    lucide::image()
+                                        .size(12)
+                                        .color(Color::from_rgb(0.03, 0.09, 0.07)),
+                                    text("Preview NFT").size(12),
+                                ]
+                                .spacing(5)
+                                .align_y(Alignment::Center),
+                            )
+                            .padding([6, 10])
+                            .style(primary_button_style)
+                            .on_press(Message::PreviewNft(
+                                tx.chain_id,
+                                tx.tx_hash.clone(),
+                                tid,
+                            )),
+                        );
+                    } else {
+                        for tid in tx.minted_token_ids.iter().take(4) {
+                            actions = actions.push(
+                                button(
+                                    row![
+                                        lucide::image()
+                                            .size(11)
+                                            .color(Color::from_rgb(0.03, 0.09, 0.07)),
+                                        text(format!("#{tid}")).size(11),
+                                    ]
+                                    .spacing(4)
+                                    .align_y(Alignment::Center),
+                                )
+                                .padding([6, 8])
+                                .style(primary_button_style)
+                                .on_press(Message::PreviewNft(
+                                    tx.chain_id,
+                                    tx.tx_hash.clone(),
+                                    tid.clone(),
+                                )),
+                            );
+                        }
+                    }
+                }
+
+                actions = actions.push(
+                    button("Explorer")
+                        .padding([6, 10])
+                        .style(secondary_button_style)
+                        .on_press(Message::OpenTxInExplorer(tx.chain_id, tx.tx_hash.clone())),
+                );
+                actions = actions.push(
+                    button("Receipt")
+                        .padding([6, 10])
+                        .style(secondary_button_style)
+                        .on_press(Message::CheckTxStatus(tx.chain_id, tx.tx_hash.clone())),
+                );
+
+                // RBF controls only apply to still-pending transactions.
+                if tx.status == TxStatus::Pending {
+                    actions = actions.push(
+                        button("Speedup (RBF)")
+                            .padding([6, 10])
+                            .style(primary_button_style)
+                            .on_press(Message::SpeedupTx(tx.tx_hash.clone())),
+                    );
+                    actions = actions.push(
+                        button("Cancel (RBF)")
+                            .padding([6, 10])
+                            .style(danger_button_style)
+                            .on_press(Message::CancelTx(tx.tx_hash.clone())),
+                    );
+                }
 
                 tx_col = tx_col.push(
                     container(
@@ -8463,7 +8999,7 @@ impl MasterMintApp {
                                 .spacing(8)
                                 .align_y(Alignment::Center),
                                 text(format!(
-                                    "chain {}  ·  nonce {}  ·  tokens {:?}{err_line}",
+                                    "{chain_name} ({})  ·  nonce {}  ·  tokens {:?}{err_line}",
                                     tx.chain_id, tx.nonce, tx.minted_token_ids
                                 ))
                                 .size(12)
@@ -8477,25 +9013,7 @@ impl MasterMintApp {
                             ]
                             .spacing(4),
                             Space::new().width(Length::Fill),
-                            button("Explorer")
-                                .padding([6, 10])
-                                .style(secondary_button_style)
-                                .on_press(Message::OpenTxInExplorer(
-                                    tx.chain_id,
-                                    tx.tx_hash.clone(),
-                                )),
-                            button("Receipt")
-                                .padding([6, 10])
-                                .style(secondary_button_style)
-                                .on_press(Message::CheckTxStatus(tx.chain_id, tx.tx_hash.clone(),)),
-                            button("Speedup (RBF)")
-                                .padding([6, 10])
-                                .style(primary_button_style)
-                                .on_press(Message::SpeedupTx(tx.tx_hash.clone())),
-                            button("Cancel (RBF)")
-                                .padding([6, 10])
-                                .style(danger_button_style)
-                                .on_press(Message::CancelTx(tx.tx_hash.clone())),
+                            actions,
                         ]
                         .spacing(8)
                         .align_y(Alignment::Center),
@@ -8546,6 +9064,17 @@ impl MasterMintApp {
 
         page.push(tx_col).push(log_card).into()
     }
+}
+
+fn open_external_url(url: &str) {
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
 fn parse_btc_net(s: &str) -> BtcNetwork {

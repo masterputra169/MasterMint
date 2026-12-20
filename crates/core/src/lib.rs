@@ -349,6 +349,138 @@ impl ChainRegistry {
                 supports_flashbots: false,
                 is_testnet: true,
             },
+            ChainConfig {
+                chain_id: 97,
+                slug: "bnb-testnet".to_string(),
+                name: "BNB Smart Chain Testnet".to_string(),
+                family: ChainFamily::Evm,
+                native_symbol: "tBNB".to_string(),
+                default_rpc_url: "https://data-seed-prebsc-1-s1.bnbchain.org:8545".to_string(),
+                default_ws_url: None,
+                explorer_url: "https://testnet.bscscan.com".to_string(),
+                supports_flashbots: false,
+                is_testnet: true,
+            },
+            ChainConfig {
+                chain_id: 17000,
+                slug: "holesky".to_string(),
+                name: "Ethereum Holesky".to_string(),
+                family: ChainFamily::Evm,
+                native_symbol: "ETH".to_string(),
+                default_rpc_url: "https://ethereum-holesky-rpc.publicnode.com".to_string(),
+                default_ws_url: Some("wss://ethereum-holesky-rpc.publicnode.com".to_string()),
+                explorer_url: "https://holesky.etherscan.io".to_string(),
+                supports_flashbots: false,
+                is_testnet: true,
+            },
+            ChainConfig {
+                chain_id: 560048,
+                slug: "hoodi".to_string(),
+                name: "Ethereum Hoodi".to_string(),
+                family: ChainFamily::Evm,
+                native_symbol: "ETH".to_string(),
+                default_rpc_url: "https://ethereum-hoodi-rpc.publicnode.com".to_string(),
+                default_ws_url: Some("wss://ethereum-hoodi-rpc.publicnode.com".to_string()),
+                explorer_url: "https://hoodi.etherscan.io".to_string(),
+                supports_flashbots: false,
+                is_testnet: true,
+            },
+            ChainConfig {
+                chain_id: 80002,
+                slug: "polygon-amoy".to_string(),
+                name: "Polygon Amoy".to_string(),
+                family: ChainFamily::Evm,
+                native_symbol: "POL".to_string(),
+                default_rpc_url: "https://rpc-amoy.polygon.technology".to_string(),
+                default_ws_url: None,
+                explorer_url: "https://amoy.polygonscan.com".to_string(),
+                supports_flashbots: false,
+                is_testnet: true,
+            },
+            ChainConfig {
+                chain_id: 43113,
+                slug: "avalanche-fuji".to_string(),
+                name: "Avalanche Fuji".to_string(),
+                family: ChainFamily::Evm,
+                native_symbol: "AVAX".to_string(),
+                default_rpc_url: "https://api.avax-test.network/ext/bc/C/rpc".to_string(),
+                default_ws_url: None,
+                explorer_url: "https://testnet.snowtrace.io".to_string(),
+                supports_flashbots: false,
+                is_testnet: true,
+            },
+            ChainConfig {
+                chain_id: 59141,
+                slug: "linea-sepolia".to_string(),
+                name: "Linea Sepolia".to_string(),
+                family: ChainFamily::Evm,
+                native_symbol: "ETH".to_string(),
+                default_rpc_url: "https://rpc.sepolia.linea.build".to_string(),
+                default_ws_url: None,
+                explorer_url: "https://sepolia.lineascan.build".to_string(),
+                supports_flashbots: false,
+                is_testnet: true,
+            },
+            ChainConfig {
+                chain_id: 534351,
+                slug: "scroll-sepolia".to_string(),
+                name: "Scroll Sepolia".to_string(),
+                family: ChainFamily::Evm,
+                native_symbol: "ETH".to_string(),
+                default_rpc_url: "https://sepolia-rpc.scroll.io".to_string(),
+                default_ws_url: None,
+                explorer_url: "https://sepolia.scrollscan.com".to_string(),
+                supports_flashbots: false,
+                is_testnet: true,
+            },
+            ChainConfig {
+                chain_id: 168587773,
+                slug: "blast-sepolia".to_string(),
+                name: "Blast Sepolia".to_string(),
+                family: ChainFamily::Evm,
+                native_symbol: "ETH".to_string(),
+                default_rpc_url: "https://sepolia.blast.io".to_string(),
+                default_ws_url: None,
+                explorer_url: "https://sepolia.blastscan.io".to_string(),
+                supports_flashbots: false,
+                is_testnet: true,
+            },
+            ChainConfig {
+                chain_id: 999999999,
+                slug: "zora-sepolia".to_string(),
+                name: "Zora Sepolia".to_string(),
+                family: ChainFamily::Evm,
+                native_symbol: "ETH".to_string(),
+                default_rpc_url: "https://sepolia.rpc.zora.energy".to_string(),
+                default_ws_url: None,
+                explorer_url: "https://sepolia.explorer.zora.energy".to_string(),
+                supports_flashbots: false,
+                is_testnet: true,
+            },
+            ChainConfig {
+                chain_id: 502,
+                slug: "solana-devnet".to_string(),
+                name: "Solana Devnet".to_string(),
+                family: ChainFamily::Solana,
+                native_symbol: "SOL".to_string(),
+                default_rpc_url: "https://api.devnet.solana.com".to_string(),
+                default_ws_url: Some("wss://api.devnet.solana.com".to_string()),
+                explorer_url: "https://solscan.io".to_string(),
+                supports_flashbots: false,
+                is_testnet: true,
+            },
+            ChainConfig {
+                chain_id: 100001,
+                slug: "btc-testnet".to_string(),
+                name: "Bitcoin Testnet".to_string(),
+                family: ChainFamily::BitcoinOrdinals,
+                native_symbol: "tBTC".to_string(),
+                default_rpc_url: "https://mempool.space/testnet/api".to_string(),
+                default_ws_url: None,
+                explorer_url: "https://mempool.space/testnet".to_string(),
+                supports_flashbots: false,
+                is_testnet: true,
+            },
         ]
     }
 
@@ -382,7 +514,93 @@ impl ChainRegistry {
             "arb-sepolia" => Self::by_id(421614),
             "op-sepolia" => Self::by_id(11155420),
             "rh-testnet" => Self::by_id(46630),
+            "bsc-testnet" | "tbnb" => Self::by_id(97),
+            "eth-holesky" => Self::by_id(17000),
+            "eth-hoodi" => Self::by_id(560048),
+            "amoy" | "pol-amoy" => Self::by_id(80002),
+            "fuji" | "avax-fuji" => Self::by_id(43113),
+            "sol-devnet" => Self::by_id(502),
+            "bitcoin-testnet" | "tbtc" => Self::by_id(100001),
             other => Self::by_slug(other),
+        }
+    }
+
+    /// Resolve the canonical block-explorer base URL for a chain ID, never
+    /// mistakenly returning Ethereum mainnet `etherscan.io` for a non-mainnet chain.
+    pub fn explorer_base_url(chain_id: u64, configured_explorer: Option<&str>) -> String {
+        if let Some(cfg) = configured_explorer
+            .map(|s| s.trim().trim_end_matches('/'))
+            .filter(|s| !s.is_empty())
+        {
+            let lower = cfg.to_ascii_lowercase();
+            let is_wrong_eth_mainnet = chain_id != 1
+                && (lower == "https://etherscan.io" || lower == "http://etherscan.io");
+            if !is_wrong_eth_mainnet {
+                return cfg.to_string();
+            }
+        }
+
+        if let Some(chain) = Self::by_id(chain_id) {
+            let trimmed = chain.explorer_url.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+
+        match chain_id {
+            10 => "https://optimistic.etherscan.io",
+            137 => "https://polygonscan.com",
+            43114 => "https://snowtrace.io",
+            59144 => "https://lineascan.build",
+            534352 => "https://scrollscan.com",
+            81457 => "https://blastscan.io",
+            7777777 => "https://explorer.zora.energy",
+            _ => "https://etherscan.io",
+        }
+        .to_string()
+    }
+
+    /// Build a chain-accurate transaction URL on the corresponding block explorer.
+    pub fn explorer_tx_url(
+        chain_id: u64,
+        tx_hash: &str,
+        configured_explorer: Option<&str>,
+    ) -> String {
+        let base = Self::explorer_base_url(chain_id, configured_explorer);
+        let hash = tx_hash.trim();
+        if chain_id == 502 {
+            // Solana Devnet on Solscan requires cluster query param.
+            format!("{base}/tx/{hash}?cluster=devnet")
+        } else if chain_id == 0 && base.contains("ordinals.com") {
+            format!("https://mempool.space/tx/{hash}")
+        } else {
+            format!("{base}/tx/{hash}")
+        }
+    }
+
+    /// Build a chain-accurate NFT token page URL on the corresponding block explorer.
+    pub fn explorer_nft_url(
+        chain_id: u64,
+        contract: &str,
+        token_id: &str,
+        configured_explorer: Option<&str>,
+    ) -> String {
+        let base = Self::explorer_base_url(chain_id, configured_explorer);
+        let c = contract.trim();
+        let id = token_id.trim();
+        let lower = base.to_ascii_lowercase();
+        if chain_id == 502 {
+            format!("{base}/token/{c}?cluster=devnet")
+        } else if chain_id == 501 {
+            format!("{base}/token/{c}")
+        } else if lower.contains("blockscout")
+            || lower.contains("explorer.zora")
+            || lower.contains("chain.robinhood")
+            || lower.contains("monadexplorer")
+        {
+            format!("{base}/token/{c}/instance/{id}")
+        } else {
+            format!("{base}/nft/{c}/{id}")
         }
     }
 }
