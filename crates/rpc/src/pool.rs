@@ -69,6 +69,19 @@ impl RpcPool {
         self.endpoints.iter().find_map(|(c, _)| c.ws_url.clone())
     }
 
+    /// Pre-warm DNS, TCP, and TLS connections on all RPC endpoints in parallel
+    /// so subsequent broadcasts hit already-open sockets with zero handshake overhead.
+    pub async fn warm_connections(&self) {
+        let mut set = tokio::task::JoinSet::new();
+        for (_, provider) in self.endpoints.iter() {
+            let p = provider.clone();
+            set.spawn(async move {
+                let _ = p.chain_id().await;
+            });
+        }
+        while set.join_next().await.is_some() {}
+    }
+
     /// Benchmark all endpoints in parallel by calling `eth_blockNumber`.
     pub async fn benchmark_all(&self) -> Vec<EndpointHealth> {
         let mut handles = Vec::with_capacity(self.endpoints.len());

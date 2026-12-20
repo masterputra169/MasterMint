@@ -351,6 +351,8 @@ impl JsonRpcProvider {
             .timeout(std::time::Duration::from_secs(8))
             .connect_timeout(std::time::Duration::from_secs(3))
             .tcp_nodelay(true)
+            .tcp_keepalive(std::time::Duration::from_secs(30))
+            .tcp_keepalive_interval(std::time::Duration::from_secs(15))
             .pool_max_idle_per_host(16)
             .pool_idle_timeout(std::time::Duration::from_secs(90))
             .build()

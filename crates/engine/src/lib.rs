@@ -367,6 +367,30 @@ pub struct TxStatusReport {
 
 type GasCache = Arc<RwLock<HashMap<(u64, String), (Instant, GasQuoteReport)>>>;
 type NonceCache = Arc<RwLock<HashMap<(u64, String), (Instant, u64)>>>;
+type ChainsCache = Arc<RwLock<Option<(Instant, Vec<ChainConfig>)>>>;
+
+/// A single pre-signed EIP-1559 transaction held hot in memory for zero-overhead trigger firing.
+#[derive(Debug, Clone)]
+pub struct PresignedTxItem {
+    pub wallet: String,
+    pub nonce: u64,
+    pub raw_tx: String,
+    pub gas_limit: u64,
+    pub value_wei: u128,
+}
+
+/// Complete pre-signed snipe bundle ready to hit the wire in sub-millisecond local dispatch.
+#[derive(Debug, Clone)]
+pub struct PresignedSnipeBundle {
+    pub target_id: Uuid,
+    pub chain_id: u64,
+    pub contract_address: String,
+    pub calldata_hex: String,
+    pub gas_quote: GasQuoteReport,
+    pub mev_mode: MevMode,
+    pub pool: RpcPool,
+    pub items: Vec<PresignedTxItem>,
+}
 
 /// Unified core engine powering both the Native Desktop GUI (`mastermint-app`) and CLI/MCP (`mastermint`).
 #[derive(Clone)]
@@ -378,6 +402,7 @@ pub struct MasterMintEngine {
     rpc_pool_cache: Arc<RwLock<HashMap<u64, (Instant, RpcPool)>>>,
     gas_cache: GasCache,
     nonce_cache: NonceCache,
+    chains_cache: ChainsCache,
 }
 
 impl std::fmt::Debug for MasterMintEngine {
@@ -405,10 +430,12 @@ impl MasterMintEngine {
             rpc_pool_cache: Arc::new(RwLock::new(HashMap::new())),
             gas_cache: Arc::new(RwLock::new(HashMap::new())),
             nonce_cache: Arc::new(RwLock::new(HashMap::new())),
+            chains_cache: Arc::new(RwLock::new(None)),
         }
     }
 
     async fn invalidate_chain_caches(&self, chain_id: Option<u64>) {
+        *self.chains_cache.write().await = None;
         match chain_id {
             Some(id) => {
                 self.rpc_pool_cache.write().await.remove(&id);
@@ -857,10 +884,21 @@ impl MasterMintEngine {
     }
 
     pub async fn resolve_chain_by_id(&self, chain_id: u64) -> Option<ChainConfig> {
-        if let Ok(chains) = self.storage.list_chains().await
-            && let Some(found) = chains.into_iter().find(|c| c.chain_id == chain_id)
         {
-            return Some(found);
+            let guard = self.chains_cache.read().await;
+            if let Some((ts, ref cached)) = *guard
+                && ts.elapsed() < Duration::from_secs(60)
+                && let Some(found) = cached.iter().find(|c| c.chain_id == chain_id)
+            {
+                return Some(found.clone());
+            }
+        }
+        if let Ok(chains) = self.storage.list_chains().await {
+            let found = chains.iter().find(|c| c.chain_id == chain_id).cloned();
+            *self.chains_cache.write().await = Some((Instant::now(), chains));
+            if found.is_some() {
+                return found;
+            }
         }
         ChainRegistry::by_id(chain_id)
     }
@@ -2095,6 +2133,219 @@ impl MasterMintEngine {
     // ---- Automated Sniper Loop ----
 
     /// Wait for the target's `TriggerMode` condition to fire (up to `max_wait`), then execute the mint.
+    /// Pre-encode calldata, warm RPC TLS sockets, fetch gas + nonces in parallel,
+    /// and pre-sign every wallet's EIP-1559 transaction in RAM BEFORE a snipe trigger fires.
+    pub async fn prepare_presigned_snipe(
+        &self,
+        req: &MintExecutionRequest,
+    ) -> anyhow::Result<PresignedSnipeBundle> {
+        let (target_res, settings_res) =
+            tokio::join!(self.get_target(req.target_id), self.storage.load_settings());
+        let target = target_res?;
+        let settings = settings_res?;
+        let effective_safety = merge_safety(&settings.safety, &target.config.safety)?;
+        if !req.dry_run && !effective_safety.allow_live_execution {
+            bail!("Safety policy blocks live execution: enable allow_live_execution first");
+        }
+        let value_wei = parse_wei(&target.config.value_wei)?;
+        let calldata = encode_dynamic_calldata(
+            &target.config.function_signature,
+            &target.config.args,
+            target.config.raw_calldata.as_deref(),
+        )?;
+        let calldata_hex = format!("0x{}", hex::encode(&calldata));
+        let (gas_res, wallets_res, pool_res) = tokio::join!(
+            self.quote_gas(target.config.chain_id, &target.config.gas_strategy),
+            self.resolve_target_wallet_addresses(
+                &target.config,
+                req.wallet_group.as_deref(),
+                &req.wallet_addresses,
+            ),
+            self.rpc_pool(target.config.chain_id),
+        );
+        let gas_quote = gas_res?;
+        let wallets = wallets_res?;
+        let pool = pool_res?;
+        if wallets.is_empty() {
+            bail!("no wallets selected for pre-signed snipe");
+        }
+        let mev_mode = req.mev_mode_override.unwrap_or(target.config.mev_mode);
+        let gas_limit = target.config.gas_limit_override.unwrap_or(250_000);
+        let chain_id = target.config.chain_id;
+        let contract = target.config.contract_address.clone();
+
+        // Warm all RPC TLS sockets concurrently with nonce fetching.
+        let mut nonce_set = tokio::task::JoinSet::new();
+        for addr in wallets.iter().cloned() {
+            let eng = self.clone();
+            let p = pool.clone();
+            nonce_set.spawn(async move {
+                let n = eng.get_nonce_fast(chain_id, &p, &addr).await;
+                (addr, n)
+            });
+        }
+        let (_, ()) = tokio::join!(async {}, pool.warm_connections());
+
+        let mut items = Vec::with_capacity(wallets.len());
+        while let Some(res) = nonce_set.join_next().await {
+            if let Ok((addr, Ok(nonce))) = res
+                && let Ok(signer) = self.get_signer(&addr, chain_id).await
+                && let Ok(signed) = signer.sign_eip1559(
+                    nonce,
+                    gas_quote.max_priority_fee_per_gas_wei,
+                    gas_quote.max_fee_per_gas_wei,
+                    gas_limit,
+                    Some(&contract),
+                    value_wei,
+                    &calldata,
+                    &[],
+                )
+            {
+                items.push(PresignedTxItem {
+                    wallet: addr,
+                    nonce,
+                    raw_tx: signed.raw_tx,
+                    gas_limit,
+                    value_wei,
+                });
+            }
+        }
+        if items.is_empty() {
+            bail!("failed to pre-sign any wallet transactions (unlock vault first)");
+        }
+        Ok(PresignedSnipeBundle {
+            target_id: target.id,
+            chain_id,
+            contract_address: contract,
+            calldata_hex,
+            gas_quote,
+            mev_mode,
+            pool,
+            items,
+        })
+    }
+
+    /// Fire a pre-signed snipe bundle straight onto the wire via hedged multi-RPC broadcast.
+    /// Zero calldata encoding, zero ECDSA signing, zero nonce/gas RPCs on the trigger path!
+    pub async fn fire_presigned_snipe(
+        &self,
+        bundle: PresignedSnipeBundle,
+    ) -> anyhow::Result<MintExecutionReport> {
+        let start = Instant::now();
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, item) in bundle.items.into_iter().enumerate() {
+            let eng = self.clone();
+            let pool = bundle.pool.clone();
+            let chain_id = bundle.chain_id;
+            let target_id = bundle.target_id;
+            let mev_mode = bundle.mev_mode;
+            let gas_quote = bundle.gas_quote.clone();
+            set.spawn(async move {
+                let w_start = Instant::now();
+                let res = pool.broadcast_raw_tx_hedged(&item.raw_tx).await;
+                let submit_ms = w_start.elapsed().as_millis() as u64;
+                match res {
+                    Ok(tx_hash) => {
+                        eng.record_nonce_sent(chain_id, &item.wallet, item.nonce)
+                            .await;
+                        let now = Utc::now();
+                        let tx_rec = TxRecord {
+                            id: Uuid::new_v4(),
+                            target_id: Some(target_id),
+                            chain_id,
+                            wallet_address: item.wallet.clone(),
+                            tx_hash: tx_hash.clone(),
+                            nonce: item.nonce,
+                            max_fee_wei: gas_quote.max_fee_per_gas_wei.to_string(),
+                            priority_fee_wei: gas_quote.max_priority_fee_per_gas_wei.to_string(),
+                            gas_limit: item.gas_limit,
+                            gas_used: None,
+                            value_wei: item.value_wei.to_string(),
+                            status: TxStatus::Pending,
+                            mev_mode,
+                            minted_token_ids: Vec::new(),
+                            error_message: None,
+                            created_at: now,
+                            updated_at: now,
+                        };
+                        let store = eng.storage.clone();
+                        let events = eng.events.clone();
+                        let tx_h = tx_hash.clone();
+                        let w_addr = item.wallet.clone();
+                        // Persist asynchronously off the critical submit path.
+                        tokio::spawn(async move {
+                            let _ = store.insert_tx(&tx_rec).await;
+                            let _ = events.send(EngineEvent::TxSubmitted {
+                                tx_hash: tx_h,
+                                wallet: w_addr,
+                                chain_id,
+                                mev_mode,
+                            });
+                        });
+                        (
+                            idx,
+                            WalletMintOutcome {
+                                wallet: item.wallet,
+                                dry_run: false,
+                                simulation: None,
+                                tx_hash: Some(tx_hash),
+                                nonce: Some(item.nonce),
+                                gas_limit: item.gas_limit,
+                                max_fee_gwei: gas_quote.max_fee_gwei,
+                                value_wei: item.value_wei.to_string(),
+                                mev_mode,
+                                error: None,
+                                submit_ms: Some(submit_ms),
+                            },
+                        )
+                    }
+                    Err(err) => {
+                        eng.invalidate_nonce(chain_id, &item.wallet).await;
+                        (
+                            idx,
+                            WalletMintOutcome {
+                                wallet: item.wallet,
+                                dry_run: false,
+                                simulation: None,
+                                tx_hash: None,
+                                nonce: Some(item.nonce),
+                                gas_limit: item.gas_limit,
+                                max_fee_gwei: gas_quote.max_fee_gwei,
+                                value_wei: item.value_wei.to_string(),
+                                mev_mode,
+                                error: Some(format!("broadcast failed: {err}")),
+                                submit_ms: Some(submit_ms),
+                            },
+                        )
+                    }
+                }
+            });
+        }
+        let mut pairs = Vec::new();
+        while let Some(res) = set.join_next().await {
+            if let Ok(p) = res {
+                pairs.push(p);
+            }
+        }
+        pairs.sort_by_key(|(idx, _)| *idx);
+        let outcomes: Vec<WalletMintOutcome> = pairs.into_iter().map(|(_, o)| o).collect();
+        let total_value_wei: u128 = outcomes
+            .iter()
+            .filter_map(|o| o.value_wei.parse::<u128>().ok())
+            .sum();
+        Ok(MintExecutionReport {
+            target_id: bundle.target_id,
+            chain_id: bundle.chain_id,
+            contract_address: bundle.contract_address,
+            calldata_hex: bundle.calldata_hex,
+            dry_run: false,
+            total_value_wei: total_value_wei.to_string(),
+            gas_quote: bundle.gas_quote,
+            outcomes,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        })
+    }
+
     pub async fn snipe_target(
         &self,
         req: MintExecutionRequest,
@@ -2102,30 +2353,87 @@ impl MasterMintEngine {
     ) -> anyhow::Result<MintExecutionReport> {
         let target = self.get_target(req.target_id).await?;
         let pool = self.rpc_pool(target.config.chain_id).await?;
+        // Pre-warm TCP/TLS connections immediately while arming sniper.
+        pool.warm_connections().await;
         let deadline = tokio::time::Instant::now() + max_wait;
 
         let trigger_reason = match &target.config.trigger {
             TriggerMode::Manual => "manual trigger".to_string(),
-            TriggerMode::Timestamp { unix_secs } => loop {
-                let now = Utc::now().timestamp() as u64;
-                if now >= *unix_secs {
-                    break format!("timestamp {unix_secs} reached");
+            TriggerMode::Timestamp { unix_secs } => {
+                let mut warmed_final = false;
+                loop {
+                    let now_ms = Utc::now().timestamp_millis() as i128;
+                    let target_ms = (*unix_secs as i128) * 1000;
+                    let rem_ms = target_ms - now_ms;
+                    if rem_ms <= 0 {
+                        break format!("timestamp {unix_secs} reached");
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        bail!("snipe timed out waiting for timestamp {unix_secs}");
+                    }
+                    // Pre-warm TLS sockets 5s before launch so sockets are hot at t=0.
+                    if rem_ms <= 5_000 && !warmed_final {
+                        warmed_final = true;
+                        pool.warm_connections().await;
+                    }
+                    // Adaptive precision sleep: tightens to 1ms inside the final 150ms window.
+                    let sleep_ms = if rem_ms > 2_000 {
+                        500
+                    } else if rem_ms > 150 {
+                        25
+                    } else {
+                        1
+                    };
+                    tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
                 }
-                if tokio::time::Instant::now() >= deadline {
-                    bail!("snipe timed out waiting for timestamp {unix_secs}");
+            }
+            TriggerMode::BlockNumber { block } => {
+                if let Some(ws_url) = pool.first_ws_url() {
+                    let (mut rx, handle) = spawn_ws_stream(ws_url, false);
+                    loop {
+                        let remaining =
+                            deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if remaining.is_zero() {
+                            handle.abort();
+                            bail!("snipe timed out waiting for block {block}");
+                        }
+                        match tokio::time::timeout(remaining, rx.recv()).await {
+                            Ok(Ok(WsEvent::NewHead(head))) if head.number >= *block => {
+                                handle.abort();
+                                break format!("ws block {} >= target {block}", head.number);
+                            }
+                            Ok(Ok(WsEvent::Disconnected(_))) | Ok(Err(_)) | Err(_) => {
+                                handle.abort();
+                                let reason = loop {
+                                    let current = pool.current_block().await?;
+                                    if current >= *block {
+                                        break format!("block {current} >= target {block}");
+                                    }
+                                    if tokio::time::Instant::now() >= deadline {
+                                        bail!(
+                                            "snipe timed out waiting for block {block} (at {current})"
+                                        );
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(100)).await;
+                                };
+                                break reason;
+                            }
+                            _ => {}
+                        }
+                    }
+                } else {
+                    loop {
+                        let current = pool.current_block().await?;
+                        if current >= *block {
+                            break format!("block {current} >= target {block}");
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            bail!("snipe timed out waiting for block {block} (at {current})");
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
                 }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            },
-            TriggerMode::BlockNumber { block } => loop {
-                let current = pool.current_block().await?;
-                if current >= *block {
-                    break format!("block {current} >= target {block}");
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    bail!("snipe timed out waiting for block {block} (at {current})");
-                }
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            },
+            }
             TriggerMode::ContractStateFlip {
                 contract,
                 call_signature,
@@ -2135,7 +2443,7 @@ impl MasterMintEngine {
                 let calldata = encode_dynamic_calldata(call_signature, &[], None)?;
                 let calldata_hex = format!("0x{}", hex::encode(calldata));
                 let expected_norm = expected_hex.trim().to_ascii_lowercase();
-                let interval = Duration::from_millis((*poll_interval_ms).max(100));
+                let interval = Duration::from_millis((*poll_interval_ms).max(25));
                 loop {
                     let current = pool.eth_call(contract, &calldata_hex).await?;
                     if current.trim().to_ascii_lowercase() == expected_norm {
@@ -4857,5 +5165,93 @@ mod tests {
         assert!(!res.update_available);
         assert!(res.repo.is_none());
         assert!(res.status_message.contains("not configured"));
+    }
+
+    #[tokio::test]
+    async fn presigned_snipe_prepares_and_fires_ultra_fast() {
+        let server = MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.method(POST)
+                .path("/")
+                .json_body_includes(r#"{"method":"eth_chainId"}"#);
+            then.status(200)
+                .json_body(serde_json::json!({"jsonrpc":"2.0","id":1,"result":"0xaa36a7"}));
+        });
+        server.mock(|when, then| {
+            when.method(POST)
+                .path("/")
+                .json_body_includes(r#"{"method":"eth_feeHistory"}"#);
+            then.status(200).json_body(serde_json::json!({
+                "jsonrpc":"2.0","id":1,"result":{
+                    "baseFeePerGas":["0x3b9aca00","0x3b9aca00"],
+                    "gasUsedRatio":[0.5],
+                    "reward":[["0x3b9aca00","0x3b9aca00","0x3b9aca00"]]
+                }
+            }));
+        });
+        server.mock(|when, then| {
+            when.method(POST)
+                .path("/")
+                .json_body_includes(r#"{"method":"eth_getTransactionCount"}"#);
+            then.status(200)
+                .json_body(serde_json::json!({"jsonrpc":"2.0","id":1,"result":"0x7"}));
+        });
+        server.mock(|when, then| {
+            when.method(POST)
+                .path("/")
+                .json_body_includes(r#"{"method":"eth_sendRawTransaction"}"#);
+            then.status(200)
+                .json_body(serde_json::json!({"jsonrpc":"2.0","id":1,"result":"0xdeadbeef"}));
+        });
+
+        let engine = setup_engine_with_mock_rpc(server.url("/")).await;
+        let pw = SecretString::from("test-pw".to_string());
+        engine.unlock_or_create_vault(&pw).await.unwrap();
+        let meta = engine
+            .import_private_key(
+                "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+                "SnipeWallet",
+                "snipers",
+                Some(&pw),
+            )
+            .await
+            .unwrap();
+
+        let mut cfg = MintConfig::minimal(
+            11155111,
+            "0x1111111111111111111111111111111111111111",
+            "mint(uint256)",
+            "0",
+        );
+        cfg.args = vec![CallArg::Uint("1".into())];
+        cfg.wallet_addresses = vec![meta.address.clone()];
+        cfg.gas_limit_override = Some(120_000);
+        cfg.safety.allow_live_execution = true;
+        let mut settings = engine.load_settings().await.unwrap();
+        settings.safety.allow_live_execution = true;
+        engine.save_settings(&settings).await.unwrap();
+
+        let target = engine.create_target("Presign", None, cfg).await.unwrap();
+        let req = MintExecutionRequest {
+            target_id: target.id,
+            wallet_group: None,
+            wallet_addresses: vec![meta.address],
+            mev_mode_override: None,
+            max_gas_gwei_override: None,
+            dry_run: false,
+            skip_simulation: true,
+        };
+        let bundle = engine.prepare_presigned_snipe(&req).await.unwrap();
+        assert_eq!(bundle.items.len(), 1);
+        assert_eq!(bundle.items[0].nonce, 7);
+
+        let report = engine.fire_presigned_snipe(bundle).await.unwrap();
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].tx_hash.as_deref(), Some("0xdeadbeef"));
+        assert!(
+            report.elapsed_ms < 250,
+            "expected ultra-fast mock dispatch, got {}ms",
+            report.elapsed_ms
+        );
     }
 }
