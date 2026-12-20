@@ -135,6 +135,7 @@ impl Storage {
         storage.seed_missing_default_chains().await?;
         storage.seed_missing_default_rpcs().await?;
         storage.repair_dead_default_rpcs().await?;
+        storage.seed_missing_backup_rpcs().await?;
         Ok(storage)
     }
 
@@ -394,6 +395,136 @@ impl Storage {
                 http_url: chain.default_rpc_url,
                 ws_url: chain.default_ws_url,
                 priority: 10,
+                enabled: true,
+                last_latency_ms: None,
+            };
+            self.upsert_rpc(&profile).await?;
+        }
+        Ok(())
+    }
+
+    /// Seeds live-verified public failover RPC endpoints (`priority: 20..25`) so
+    /// MasterMint's hedged reads & failover work out-of-the-box without API keys.
+    async fn seed_missing_backup_rpcs(&self) -> StorageResult<()> {
+        let backups: &[(u64, &str, &str, Option<&str>, u32)] = &[
+            // Mainnets (verified live)
+            (
+                1,
+                "Ethereum (dRPC Public)",
+                "https://eth.drpc.org",
+                Some("wss://eth.drpc.org"),
+                20,
+            ),
+            (
+                8453,
+                "Base (dRPC Public)",
+                "https://base.drpc.org",
+                Some("wss://base.drpc.org"),
+                20,
+            ),
+            (
+                42161,
+                "Arbitrum (dRPC Public)",
+                "https://arbitrum.drpc.org",
+                Some("wss://arbitrum.drpc.org"),
+                20,
+            ),
+            (
+                42161,
+                "Arbitrum (PublicNode)",
+                "https://arbitrum-one-rpc.publicnode.com",
+                Some("wss://arbitrum-one-rpc.publicnode.com"),
+                25,
+            ),
+            (
+                56,
+                "BNB (BlastAPI Public)",
+                "https://bsc-mainnet.public.blastapi.io",
+                None,
+                20,
+            ),
+            // Testnets (verified live)
+            (
+                11155111,
+                "Sepolia (dRPC Public)",
+                "https://sepolia.drpc.org",
+                Some("wss://sepolia.drpc.org"),
+                20,
+            ),
+            (
+                84532,
+                "Base Sepolia (dRPC Public)",
+                "https://base-sepolia.drpc.org",
+                Some("wss://base-sepolia.drpc.org"),
+                20,
+            ),
+            (
+                84532,
+                "Base Sepolia (PublicNode)",
+                "https://base-sepolia-rpc.publicnode.com",
+                Some("wss://base-sepolia-rpc.publicnode.com"),
+                25,
+            ),
+            (
+                421614,
+                "Arbitrum Sepolia (PublicNode)",
+                "https://arbitrum-sepolia-rpc.publicnode.com",
+                Some("wss://arbitrum-sepolia-rpc.publicnode.com"),
+                20,
+            ),
+            (
+                11155420,
+                "Optimism Sepolia (PublicNode)",
+                "https://optimism-sepolia-rpc.publicnode.com",
+                Some("wss://optimism-sepolia-rpc.publicnode.com"),
+                20,
+            ),
+            (
+                97,
+                "BNB Testnet (PublicNode)",
+                "https://bsc-testnet-rpc.publicnode.com",
+                Some("wss://bsc-testnet-rpc.publicnode.com"),
+                20,
+            ),
+            (
+                80002,
+                "Polygon Amoy (PublicNode)",
+                "https://polygon-amoy-bor-rpc.publicnode.com",
+                Some("wss://polygon-amoy-bor-rpc.publicnode.com"),
+                20,
+            ),
+            (
+                43113,
+                "Avalanche Fuji (PublicNode)",
+                "https://avalanche-fuji-c-chain-rpc.publicnode.com",
+                Some("wss://avalanche-fuji-c-chain-rpc.publicnode.com"),
+                20,
+            ),
+        ];
+
+        let existing = self.list_rpcs(None).await?;
+        let existing_pairs: std::collections::HashSet<(u64, String)> = existing
+            .iter()
+            .map(|r| {
+                (
+                    r.chain_id,
+                    r.http_url.trim().trim_end_matches('/').to_ascii_lowercase(),
+                )
+            })
+            .collect();
+
+        for &(chain_id, label, http_url, ws_url, priority) in backups {
+            let norm = http_url.trim_end_matches('/').to_ascii_lowercase();
+            if existing_pairs.contains(&(chain_id, norm)) {
+                continue;
+            }
+            let profile = RpcEndpointProfile {
+                id: Uuid::new_v4(),
+                chain_id,
+                label: label.to_string(),
+                http_url: http_url.to_string(),
+                ws_url: ws_url.map(|s| s.to_string()),
+                priority,
                 enabled: true,
                 last_latency_ms: None,
             };

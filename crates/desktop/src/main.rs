@@ -22,8 +22,8 @@ use engine::solana_mint::{
 use engine::{
     ApprovalMatrixReport, BackrunReport, BackrunRequest, EligibilityReport, GasQuoteReport,
     MasterMintEngine, MintExecutionReport, MintExecutionRequest, NftPreview, NftSweepRequest,
-    OPENSEA_CONDUIT_ADDRESS, PortfolioPnlReport, TxStatusReport, UpdateCheckResult,
-    WalletBalanceReport,
+    OPENSEA_CONDUIT_ADDRESS, PortfolioPnlReport, RpcProviderPreset, TxStatusReport,
+    UpdateCheckResult, WalletBalanceReport,
 };
 use iced::keyboard;
 use iced::widget::{
@@ -231,6 +231,10 @@ enum Message {
     NewRpcHttpChanged(String),
     NewRpcWsChanged(String),
     AddRpc,
+    DeleteRpc(Uuid),
+    RpcProviderSelected(String),
+    RpcProviderKeyChanged(String),
+    ApplyRpcProvider,
     SafetyMaxPriceChanged(String),
     SafetyMaxTotalChanged(String),
     SafetyMaxFeeGweiChanged(String),
@@ -563,6 +567,10 @@ struct MasterMintApp {
     network_is_testnet: bool,
     remember_vault_password: bool,
     has_saved_keyring_password: bool,
+
+    // 1-click multi-chain RPC provider setup
+    rpc_provider_choice: String,
+    rpc_provider_key_input: String,
 }
 
 impl MasterMintApp {
@@ -727,6 +735,9 @@ impl MasterMintApp {
             network_is_testnet: false,
             remember_vault_password: false,
             has_saved_keyring_password: false,
+
+            rpc_provider_choice: "Alchemy".to_string(),
+            rpc_provider_key_input: String::new(),
         };
 
         let init_task = Task::perform(
@@ -2186,6 +2197,48 @@ impl MasterMintApp {
             Message::NewRpcLabelChanged(v) => {
                 self.new_rpc_label = v;
                 Task::none()
+            }
+            Message::RpcProviderSelected(v) => {
+                self.rpc_provider_choice = v;
+                Task::none()
+            }
+            Message::RpcProviderKeyChanged(v) => {
+                self.rpc_provider_key_input = v;
+                Task::none()
+            }
+            Message::ApplyRpcProvider => {
+                let Some(engine) = self.engine.clone() else {
+                    return Task::none();
+                };
+                let provider = RpcProviderPreset::from_label(&self.rpc_provider_choice);
+                let api_key = self.rpc_provider_key_input.clone();
+                self.busy_ops += 1;
+                Task::perform(
+                    async move {
+                        let count = engine
+                            .apply_rpc_provider_preset(provider, &api_key)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(format!(
+                            "Configured {count} {} HTTP + WS RPC endpoint(s) at Priority 1",
+                            provider.label()
+                        ))
+                    },
+                    Message::ActionFeedback,
+                )
+            }
+            Message::DeleteRpc(id) => {
+                let Some(engine) = self.engine.clone() else {
+                    return Task::none();
+                };
+                self.busy_ops += 1;
+                Task::perform(
+                    async move {
+                        engine.delete_rpc(id).await.map_err(|e| e.to_string())?;
+                        Ok("Removed RPC endpoint".to_string())
+                    },
+                    Message::ActionFeedback,
+                )
             }
             Message::NewRpcHttpChanged(v) => {
                 self.new_rpc_http = v;
@@ -8204,6 +8257,68 @@ impl MasterMintApp {
         .padding(20)
         .style(card_style);
 
+        let quick_provider_box = container(
+            column![
+                row![
+                    lucide::zap().size(13).color(ACCENT_MINT_BRIGHT),
+                    text("Quick-Configure RPC Provider (1-Click Multi-Chain)")
+                        .size(13)
+                        .color(TEXT_PRIMARY),
+                    Space::new().width(Length::Fill),
+                    text("Auto-sets HTTP + WSS at Priority 1 (keeps PublicNode/dRPC as failover)")
+                        .size(11)
+                        .color(TEXT_MUTED),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+                row![
+                    pick_list(
+                        vec![
+                            "Alchemy".to_string(),
+                            "Infura".to_string(),
+                            "dRPC".to_string(),
+                            "Helius (Solana)".to_string(),
+                        ],
+                        Some(self.rpc_provider_choice.clone()),
+                        Message::RpcProviderSelected,
+                    )
+                    .width(Length::Fixed(160.0))
+                    .padding([8, 10])
+                    .text_size(12)
+                    .style(pick_list_style)
+                    .menu_style(pick_menu_style),
+                    text_input("Paste provider API key...", &self.rpc_provider_key_input)
+                        .secure(true)
+                        .style(input_style)
+                        .padding(9)
+                        .on_input(Message::RpcProviderKeyChanged)
+                        .width(Length::Fill),
+                    button(
+                        row![
+                            lucide::zap()
+                                .size(13)
+                                .color(Color::from_rgb(0.02, 0.08, 0.06)),
+                            text("Apply All Chains").size(12),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([9, 14])
+                    .style(primary_button_style)
+                    .on_press(Message::ApplyRpcProvider),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                text("Tip: QuickNode uses unique per-chain URLs — paste them in the manual Add RPC row below.")
+                    .size(11)
+                    .color(TEXT_MUTED),
+            ]
+            .spacing(8),
+        )
+        .padding(14)
+        .width(Length::Fill)
+        .style(elevated_card_style);
+
         let mut rpc_col = column![
             row![
                 lucide::server().size(16).color(ACCENT_MINT_BRIGHT),
@@ -8223,6 +8338,7 @@ impl MasterMintApp {
             ]
             .spacing(8)
             .align_y(Alignment::Center),
+            quick_provider_box,
             row![
                 text_input("Label", &self.new_rpc_label)
                     .style(input_style)
@@ -8271,12 +8387,41 @@ impl MasterMintApp {
             .iter()
             .filter(|r| r.chain_id == self.current_chain_id())
         {
-            rpc_col = rpc_col.push(latency_bar(
-                format!("{} ({})", r.label, r.http_url),
-                r.last_latency_ms,
-                r.enabled,
-                None,
-            ));
+            let ws_tag = if r.ws_url.is_some() { " + WS" } else { "" };
+            rpc_col = rpc_col.push(
+                row![
+                    container(text(format!("P{}", r.priority)).size(10).color(
+                        if r.priority <= 5 {
+                            ACCENT_MINT_BRIGHT
+                        } else {
+                            TEXT_SECONDARY
+                        }
+                    ),)
+                    .padding([3, 7])
+                    .style(status_pill_style(if r.priority <= 5 {
+                        ACCENT_MINT_BRIGHT
+                    } else {
+                        TEXT_SECONDARY
+                    })),
+                    container(latency_bar(
+                        format!("{} ({}){ws_tag}", r.label, r.http_url),
+                        r.last_latency_ms,
+                        r.enabled,
+                        None,
+                    ))
+                    .width(Length::Fill),
+                    button(
+                        lucide::trash()
+                            .size(12)
+                            .color(Color::from_rgb(0.98, 0.65, 0.65))
+                    )
+                    .padding([6, 8])
+                    .style(danger_button_style)
+                    .on_press(Message::DeleteRpc(r.id)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
         }
 
         let rpc_card = container(rpc_col).padding(20).style(card_style);

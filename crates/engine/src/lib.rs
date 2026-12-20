@@ -355,6 +355,176 @@ impl PortfolioPnlReport {
     }
 }
 
+/// Supported 1-click multi-chain RPC providers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RpcProviderPreset {
+    Alchemy,
+    Infura,
+    Drpc,
+    Helius,
+}
+
+impl RpcProviderPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Alchemy => "Alchemy",
+            Self::Infura => "Infura",
+            Self::Drpc => "dRPC",
+            Self::Helius => "Helius (Solana)",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Self {
+        match label.trim().to_ascii_lowercase().as_str() {
+            "infura" => Self::Infura,
+            "drpc" => Self::Drpc,
+            "helius" | "helius (solana)" => Self::Helius,
+            _ => Self::Alchemy,
+        }
+    }
+}
+
+/// Builds `priority: 1` HTTP + WebSocket RPC endpoint profiles for every chain
+/// supported by the given provider using the user's API key.
+pub fn build_provider_rpc_profiles(
+    provider: RpcProviderPreset,
+    api_key: &str,
+) -> anyhow::Result<Vec<RpcEndpointProfile>> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        bail!("{} API key cannot be empty", provider.label());
+    }
+
+    let mut out = Vec::new();
+    match provider {
+        RpcProviderPreset::Alchemy => {
+            let nets: &[(u64, &str, &str)] = &[
+                (1, "Ethereum", "eth-mainnet"),
+                (8453, "Base", "base-mainnet"),
+                (42161, "Arbitrum", "arb-mainnet"),
+                (56, "BNB", "bnb-mainnet"),
+                (143, "Monad", "monad-mainnet"),
+                (501, "Solana", "solana-mainnet"),
+                (11155111, "Sepolia", "eth-sepolia"),
+                (84532, "Base Sepolia", "base-sepolia"),
+                (421614, "Arbitrum Sepolia", "arb-sepolia"),
+                (11155420, "Optimism Sepolia", "opt-sepolia"),
+                (97, "BNB Testnet", "bnb-testnet"),
+                (17000, "Holesky", "eth-holesky"),
+                (560048, "Hoodi", "eth-hoodi"),
+                (80002, "Polygon Amoy", "polygon-amoy"),
+                (43113, "Avalanche Fuji", "avax-fuji"),
+                (59141, "Linea Sepolia", "linea-sepolia"),
+                (534351, "Scroll Sepolia", "scroll-sepolia"),
+                (168587773, "Blast Sepolia", "blast-sepolia"),
+                (999999999, "Zora Sepolia", "zora-sepolia"),
+                (10143, "Monad Testnet", "monad-testnet"),
+                (502, "Solana Devnet", "solana-devnet"),
+            ];
+            for &(chain_id, name, sub) in nets {
+                out.push(RpcEndpointProfile {
+                    id: Uuid::new_v4(),
+                    chain_id,
+                    label: format!("{name} (Alchemy)"),
+                    http_url: format!("https://{sub}.g.alchemy.com/v2/{key}"),
+                    ws_url: Some(format!("wss://{sub}.g.alchemy.com/v2/{key}")),
+                    priority: 1,
+                    enabled: true,
+                    last_latency_ms: None,
+                });
+            }
+        }
+        RpcProviderPreset::Infura => {
+            let nets: &[(u64, &str, &str)] = &[
+                (1, "Ethereum", "mainnet"),
+                (8453, "Base", "base-mainnet"),
+                (42161, "Arbitrum", "arbitrum-mainnet"),
+                (56, "BNB", "bsc-mainnet"),
+                (11155111, "Sepolia", "sepolia"),
+                (84532, "Base Sepolia", "base-sepolia"),
+                (421614, "Arbitrum Sepolia", "arbitrum-sepolia"),
+                (11155420, "Optimism Sepolia", "optimism-sepolia"),
+                (17000, "Holesky", "holesky"),
+                (560048, "Hoodi", "hoodi"),
+                (80002, "Polygon Amoy", "polygon-amoy"),
+                (43113, "Avalanche Fuji", "avalanche-fuji"),
+                (59141, "Linea Sepolia", "linea-sepolia"),
+                (168587773, "Blast Sepolia", "blast-sepolia"),
+            ];
+            for &(chain_id, name, sub) in nets {
+                out.push(RpcEndpointProfile {
+                    id: Uuid::new_v4(),
+                    chain_id,
+                    label: format!("{name} (Infura)"),
+                    http_url: format!("https://{sub}.infura.io/v3/{key}"),
+                    ws_url: Some(format!("wss://{sub}.infura.io/ws/v3/{key}")),
+                    priority: 1,
+                    enabled: true,
+                    last_latency_ms: None,
+                });
+            }
+        }
+        RpcProviderPreset::Drpc => {
+            let nets: &[(u64, &str, &str)] = &[
+                (1, "Ethereum", "ethereum"),
+                (8453, "Base", "base"),
+                (42161, "Arbitrum", "arbitrum"),
+                (56, "BNB", "bsc"),
+                (501, "Solana", "solana"),
+                (11155111, "Sepolia", "sepolia"),
+                (84532, "Base Sepolia", "base-sepolia"),
+                (421614, "Arbitrum Sepolia", "arbitrum-sepolia"),
+                (11155420, "Optimism Sepolia", "optimism-sepolia"),
+                (97, "BNB Testnet", "bsc-testnet"),
+                (17000, "Holesky", "holesky"),
+                (80002, "Polygon Amoy", "polygon-amoy"),
+                (43113, "Avalanche Fuji", "avax-fuji"),
+                (59141, "Linea Sepolia", "linea-sepolia"),
+                (534351, "Scroll Sepolia", "scroll-sepolia"),
+                (168587773, "Blast Sepolia", "blast-sepolia"),
+                (999999999, "Zora Sepolia", "zora-sepolia"),
+                (502, "Solana Devnet", "solana-devnet"),
+            ];
+            for &(chain_id, name, net) in nets {
+                out.push(RpcEndpointProfile {
+                    id: Uuid::new_v4(),
+                    chain_id,
+                    label: format!("{name} (dRPC)"),
+                    http_url: format!("https://lb.drpc.org/ogrpc?network={net}&dkey={key}"),
+                    ws_url: Some(format!("wss://lb.drpc.org/ogws?network={net}&dkey={key}")),
+                    priority: 1,
+                    enabled: true,
+                    last_latency_ms: None,
+                });
+            }
+        }
+        RpcProviderPreset::Helius => {
+            out.push(RpcEndpointProfile {
+                id: Uuid::new_v4(),
+                chain_id: 501,
+                label: "Solana (Helius)".to_string(),
+                http_url: format!("https://mainnet.helius-rpc.com/?api-key={key}"),
+                ws_url: Some(format!("wss://mainnet.helius-rpc.com/?api-key={key}")),
+                priority: 1,
+                enabled: true,
+                last_latency_ms: None,
+            });
+            out.push(RpcEndpointProfile {
+                id: Uuid::new_v4(),
+                chain_id: 502,
+                label: "Solana Devnet (Helius)".to_string(),
+                http_url: format!("https://devnet.helius-rpc.com/?api-key={key}"),
+                ws_url: Some(format!("wss://devnet.helius-rpc.com/?api-key={key}")),
+                priority: 1,
+                enabled: true,
+                last_latency_ms: None,
+            });
+        }
+    }
+
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TxStatusReport {
     pub tx_hash: String,
@@ -1178,6 +1348,46 @@ impl MasterMintEngine {
         self.storage.upsert_rpc(&profile).await?;
         self.invalidate_chain_caches(Some(cid)).await;
         Ok(())
+    }
+
+    pub async fn delete_rpc(&self, id: Uuid) -> anyhow::Result<bool> {
+        let deleted = self.storage.delete_rpc(id).await?;
+        if deleted {
+            self.invalidate_chain_caches(None).await;
+        }
+        Ok(deleted)
+    }
+
+    /// Configures `priority: 1` HTTP + WebSocket RPC endpoints across all supported
+    /// chains for the chosen provider (Alchemy, Infura, dRPC, or Helius).
+    /// Re-applying updates existing entries matching the same `(chain_id, label)`.
+    pub async fn apply_rpc_provider_preset(
+        &self,
+        provider: RpcProviderPreset,
+        api_key: &str,
+    ) -> anyhow::Result<usize> {
+        let profiles = build_provider_rpc_profiles(provider, api_key)?;
+        let existing = self.storage.list_rpcs(None).await?;
+        let mut count = 0usize;
+        for mut profile in profiles {
+            if let Some(prev) = existing
+                .iter()
+                .find(|r| r.chain_id == profile.chain_id && r.label == profile.label)
+            {
+                profile.id = prev.id;
+            }
+            self.storage.upsert_rpc(&profile).await?;
+            count += 1;
+        }
+        self.invalidate_chain_caches(None).await;
+        self.emit_log(
+            "INFO",
+            format!(
+                "Configured {count} {} multi-chain RPC endpoint(s) at priority 1",
+                provider.label()
+            ),
+        );
+        Ok(count)
     }
 
     pub async fn quote_gas(
@@ -5692,5 +5902,24 @@ mod tests {
         let (decoded, is_svg) = decode_data_image_uri(&uri).unwrap();
         assert!(is_svg);
         assert_eq!(std::str::from_utf8(&decoded).unwrap(), svg);
+    }
+
+    #[test]
+    fn provider_presets_generate_valid_multi_chain_urls() {
+        let alchemy = build_provider_rpc_profiles(RpcProviderPreset::Alchemy, "demo_key").unwrap();
+        assert!(alchemy.len() >= 15);
+        assert!(alchemy.iter().all(|p| p.priority == 1));
+        assert!(alchemy.iter().any(|p| p.chain_id == 84532
+            && p.http_url == "https://base-sepolia.g.alchemy.com/v2/demo_key"
+            && p.ws_url.as_deref() == Some("wss://base-sepolia.g.alchemy.com/v2/demo_key")));
+
+        let helius = build_provider_rpc_profiles(RpcProviderPreset::Helius, "hkey").unwrap();
+        assert_eq!(helius.len(), 2);
+        assert!(
+            helius
+                .iter()
+                .any(|p| p.chain_id == 501 && p.http_url.contains("helius-rpc.com"))
+        );
+        assert!(build_provider_rpc_profiles(RpcProviderPreset::Infura, "   ").is_err());
     }
 }
