@@ -9,9 +9,10 @@ pub use rarity;
 pub use seaport;
 pub use solana_mint;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -22,7 +23,7 @@ use detection::{
     SourcifyAbiResolver, UrlKind, blockscout_base_url_for_chain, classify_url,
     infer_chain_id_from_url, reservoir_base_url_for_chain,
 };
-use gas_oracle::{FeeHistory, GasMode, GasOracle, RollingGasOracle, predicted_next_base_fee};
+use gas_oracle::{GasMode, GasOracle, RollingGasOracle};
 use mastermint_core::{
     CallArg, ChainConfig, ChainFamily, ChainRegistry, GasStrategy, MevMode, MintConfig, MintTarget,
     RpcEndpointProfile, SafetyLimits, TargetStatus, TriggerMode, TxRecord, TxStatus, format_eth,
@@ -161,6 +162,8 @@ pub struct WalletMintOutcome {
     pub value_wei: String,
     pub mev_mode: MevMode,
     pub error: Option<String>,
+    #[serde(default)]
+    pub submit_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,6 +176,8 @@ pub struct MintExecutionReport {
     pub total_value_wei: String,
     pub gas_quote: GasQuoteReport,
     pub outcomes: Vec<WalletMintOutcome>,
+    #[serde(default)]
+    pub elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -360,6 +365,9 @@ pub struct TxStatusReport {
     pub minted_token_ids: Vec<String>,
 }
 
+type GasCache = Arc<RwLock<HashMap<(u64, String), (Instant, GasQuoteReport)>>>;
+type NonceCache = Arc<RwLock<HashMap<(u64, String), (Instant, u64)>>>;
+
 /// Unified core engine powering both the Native Desktop GUI (`mastermint-app`) and CLI/MCP (`mastermint`).
 #[derive(Clone)]
 pub struct MasterMintEngine {
@@ -367,6 +375,9 @@ pub struct MasterMintEngine {
     vault: Arc<RwLock<Option<Vault>>>,
     vault_path: PathBuf,
     events: broadcast::Sender<EngineEvent>,
+    rpc_pool_cache: Arc<RwLock<HashMap<u64, (Instant, RpcPool)>>>,
+    gas_cache: GasCache,
+    nonce_cache: NonceCache,
 }
 
 impl std::fmt::Debug for MasterMintEngine {
@@ -391,7 +402,62 @@ impl MasterMintEngine {
             vault: Arc::new(RwLock::new(None)),
             vault_path,
             events,
+            rpc_pool_cache: Arc::new(RwLock::new(HashMap::new())),
+            gas_cache: Arc::new(RwLock::new(HashMap::new())),
+            nonce_cache: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    async fn invalidate_chain_caches(&self, chain_id: Option<u64>) {
+        match chain_id {
+            Some(id) => {
+                self.rpc_pool_cache.write().await.remove(&id);
+                self.gas_cache
+                    .write()
+                    .await
+                    .retain(|(cid, _), _| *cid != id);
+            }
+            None => {
+                self.rpc_pool_cache.write().await.clear();
+                self.gas_cache.write().await.clear();
+            }
+        }
+    }
+
+    async fn get_nonce_fast(
+        &self,
+        chain_id: u64,
+        pool: &RpcPool,
+        address: &str,
+    ) -> anyhow::Result<u64> {
+        let key = (chain_id, address.to_ascii_lowercase());
+        {
+            let guard = self.nonce_cache.read().await;
+            if let Some((ts, cached)) = guard.get(&key)
+                && ts.elapsed() < Duration::from_secs(15)
+            {
+                return Ok(*cached);
+            }
+        }
+        let nonce = pool.transaction_count(address).await?;
+        self.nonce_cache
+            .write()
+            .await
+            .insert(key, (Instant::now(), nonce));
+        Ok(nonce)
+    }
+
+    async fn record_nonce_sent(&self, chain_id: u64, address: &str, sent_nonce: u64) {
+        let key = (chain_id, address.to_ascii_lowercase());
+        self.nonce_cache
+            .write()
+            .await
+            .insert(key, (Instant::now(), sent_nonce.saturating_add(1)));
+    }
+
+    async fn invalidate_nonce(&self, chain_id: u64, address: &str) {
+        let key = (chain_id, address.to_ascii_lowercase());
+        self.nonce_cache.write().await.remove(&key);
     }
 
     pub fn storage(&self) -> &Storage {
@@ -763,6 +829,7 @@ impl MasterMintEngine {
                 })
                 .await;
         }
+        self.invalidate_chain_caches(Some(chain.chain_id)).await;
         self.emit_log(
             "INFO",
             format!(
@@ -776,6 +843,7 @@ impl MasterMintEngine {
     pub async fn delete_chain(&self, slug: &str) -> anyhow::Result<bool> {
         let deleted = self.storage.delete_chain(slug).await?;
         if deleted {
+            self.invalidate_chain_caches(None).await;
             self.emit_log("INFO", format!("Deleted chain '{slug}'"));
         }
         Ok(deleted)
@@ -783,6 +851,7 @@ impl MasterMintEngine {
 
     pub async fn reset_chains(&self) -> anyhow::Result<Vec<ChainConfig>> {
         self.storage.reset_default_chains().await?;
+        self.invalidate_chain_caches(None).await;
         self.emit_log("INFO", "Reset blockchain registry to defaults");
         self.list_chains().await
     }
@@ -797,6 +866,16 @@ impl MasterMintEngine {
     }
 
     pub async fn rpc_pool(&self, chain_id: u64) -> anyhow::Result<RpcPool> {
+        // Keep TCP/TLS connections hot by caching each chain's RpcPool for 30s
+        // (explicitly invalidated on any chain/RPC edit).
+        {
+            let guard = self.rpc_pool_cache.read().await;
+            if let Some((ts, pool)) = guard.get(&chain_id)
+                && ts.elapsed() < Duration::from_secs(30)
+            {
+                return Ok(pool.clone());
+            }
+        }
         let saved = self.storage.list_rpcs(Some(chain_id)).await?;
         let enabled: Vec<RpcEndpointConfig> = saved
             .into_iter()
@@ -808,13 +887,18 @@ impl MasterMintEngine {
                 priority: r.priority,
             })
             .collect();
-        if !enabled.is_empty() {
-            return RpcPool::from_configs(enabled);
-        }
-        if let Some(chain) = self.resolve_chain_by_id(chain_id).await {
-            return RpcPool::single(chain.default_rpc_url, chain.default_ws_url);
-        }
-        bail!("no RPC endpoints configured for chain_id {chain_id}")
+        let pool = if !enabled.is_empty() {
+            RpcPool::from_configs(enabled)?
+        } else if let Some(chain) = self.resolve_chain_by_id(chain_id).await {
+            RpcPool::single(chain.default_rpc_url, chain.default_ws_url)?
+        } else {
+            bail!("no RPC endpoints configured for chain_id {chain_id}")
+        };
+        self.rpc_pool_cache
+            .write()
+            .await
+            .insert(chain_id, (Instant::now(), pool.clone()));
+        Ok(pool)
     }
 
     pub async fn benchmark_rpcs(&self, chain_id: u64) -> anyhow::Result<Vec<EndpointHealth>> {
@@ -832,7 +916,9 @@ impl MasterMintEngine {
     }
 
     pub async fn add_rpc(&self, profile: RpcEndpointProfile) -> anyhow::Result<()> {
+        let cid = profile.chain_id;
         self.storage.upsert_rpc(&profile).await?;
+        self.invalidate_chain_caches(Some(cid)).await;
         Ok(())
     }
 
@@ -887,13 +973,17 @@ impl MasterMintEngine {
             });
         }
 
+        let cache_key = (chain_id, format!("{strategy:?}"));
+        {
+            let guard = self.gas_cache.read().await;
+            if let Some((ts, cached)) = guard.get(&cache_key)
+                && ts.elapsed() < Duration::from_secs(2)
+            {
+                return Ok(cached.clone());
+            }
+        }
+
         let pool = self.rpc_pool(chain_id).await?;
-        let raw_hist = pool
-            .fee_history(5, &[25.0, 50.0, 75.0])
-            .await
-            .unwrap_or_default();
-        let history = FeeHistory::from_raw(raw_hist, 10);
-        let base_fee = predicted_next_base_fee(&history);
         let mode = match strategy {
             GasStrategy::Safe => GasMode::Conservative,
             GasStrategy::Standard => GasMode::Auto,
@@ -901,25 +991,31 @@ impl MasterMintEngine {
             GasStrategy::Custom { .. } => GasMode::Auto,
         };
         let mut oracle = RollingGasOracle::new(pool, mode);
+        // Single eth_feeHistory call (eliminates prior duplicate RPC round-trip).
         let _ = oracle.update_fee_history().await;
         let price = oracle
             .current_gas_price()
             .await
             .unwrap_or(gas_oracle::GasPrice {
-                base_fee,
-                predicted_base_fee: base_fee,
-                max_fee_per_gas: base_fee.saturating_mul(2).max(2_000_000_000),
+                base_fee: 1_000_000_000,
+                predicted_base_fee: 1_000_000_000,
+                max_fee_per_gas: 2_000_000_000,
                 max_priority_fee_per_gas: 1_500_000_000,
             });
-        Ok(GasQuoteReport {
+        let report = GasQuoteReport {
             chain_id,
             strategy: strategy.clone(),
-            base_fee_wei: base_fee,
+            base_fee_wei: price.base_fee,
             max_fee_per_gas_wei: price.max_fee_per_gas,
             max_priority_fee_per_gas_wei: price.max_priority_fee_per_gas,
             max_fee_gwei: price.max_fee_per_gas as f64 / 1e9,
             priority_fee_gwei: price.max_priority_fee_per_gas as f64 / 1e9,
-        })
+        };
+        self.gas_cache
+            .write()
+            .await
+            .insert(cache_key, (Instant::now(), report.clone()));
+        Ok(report)
     }
 
     // ---- Detection & Contract Inspection ----
@@ -1143,8 +1239,11 @@ impl MasterMintEngine {
         &self,
         req: MintExecutionRequest,
     ) -> anyhow::Result<MintExecutionReport> {
-        let target = self.get_target(req.target_id).await?;
-        let settings = self.storage.load_settings().await?;
+        let exec_start = Instant::now();
+        let (target_res, settings_res) =
+            tokio::join!(self.get_target(req.target_id), self.storage.load_settings());
+        let target = target_res?;
+        let settings = settings_res?;
         let effective_safety = merge_safety(&settings.safety, &target.config.safety)?;
 
         let value_wei = parse_wei(&target.config.value_wei)?;
@@ -1164,9 +1263,20 @@ impl MasterMintEngine {
         )?;
         let calldata_hex = format!("0x{}", hex::encode(&calldata));
 
-        let gas_quote = self
-            .quote_gas(target.config.chain_id, &target.config.gas_strategy)
-            .await?;
+        // Fetch gas quote, wallets, and hot RPC pool concurrently in a single parallel phase.
+        let (gas_res, wallets_res, pool_res) = tokio::join!(
+            self.quote_gas(target.config.chain_id, &target.config.gas_strategy),
+            self.resolve_target_wallet_addresses(
+                &target.config,
+                req.wallet_group.as_deref(),
+                &req.wallet_addresses,
+            ),
+            self.rpc_pool(target.config.chain_id),
+        );
+        let gas_quote = gas_res?;
+        let wallets = wallets_res?;
+        let pool = pool_res?;
+
         let max_allowed_gwei = req
             .max_gas_gwei_override
             .map(|o| o.min(effective_safety.max_fee_gwei))
@@ -1178,14 +1288,6 @@ impl MasterMintEngine {
                 max_allowed_gwei
             );
         }
-
-        let wallets = self
-            .resolve_target_wallet_addresses(
-                &target.config,
-                req.wallet_group.as_deref(),
-                &req.wallet_addresses,
-            )
-            .await?;
         if wallets.is_empty() {
             bail!("no wallets selected for mint execution (unlock vault or specify wallet group)");
         }
@@ -1208,10 +1310,9 @@ impl MasterMintEngine {
         }
         let is_dry_run = req.dry_run;
         let mev_mode = req.mev_mode_override.unwrap_or(target.config.mev_mode);
-        let pool = self.rpc_pool(target.config.chain_id).await?;
 
         // Parallel multi-wallet execution fan-out via JoinSet, isolating per-wallet errors
-        // so one failing wallet never loses tx hashes from other wallets.
+        // and overlapping simulation + nonce fetch to cut submit latency to a single RTT.
         let mut join_set = tokio::task::JoinSet::new();
         for (idx, wallet_addr) in wallets.into_iter().enumerate() {
             let engine = self.clone();
@@ -1227,7 +1328,24 @@ impl MasterMintEngine {
             let gas_buffer_pct = settings.default_gas_buffer_pct;
 
             join_set.spawn(async move {
-                let sim = if require_sim {
+                let w_start = Instant::now();
+                let (sim, nonce_res) = if is_dry_run {
+                    let s = if require_sim {
+                        let sim_req = SimulationRequest {
+                            chain_id,
+                            from: wallet_addr.clone(),
+                            to: contract_address.clone(),
+                            value_wei,
+                            calldata_hex: calldata_hex.clone(),
+                            gas_limit: gas_limit_override,
+                            gas_buffer_pct,
+                        };
+                        Some(Simulator::simulate_via_rpc(&pool, &sim_req).await)
+                    } else {
+                        None
+                    };
+                    (s, None)
+                } else if require_sim {
                     let sim_req = SimulationRequest {
                         chain_id,
                         from: wallet_addr.clone(),
@@ -1237,34 +1355,44 @@ impl MasterMintEngine {
                         gas_limit: gas_limit_override,
                         gas_buffer_pct,
                     };
-                    let outcome = Simulator::simulate_via_rpc(&pool, &sim_req).await;
-                    if !outcome.success {
-                        return (
-                            idx,
-                            WalletMintOutcome {
-                                wallet: wallet_addr,
-                                dry_run: is_dry_run,
-                                gas_limit: outcome.recommended_gas_limit,
-                                max_fee_gwei: gas_quote.max_fee_gwei,
-                                value_wei: value_wei.to_string(),
-                                mev_mode,
-                                tx_hash: None,
-                                nonce: None,
-                                error: Some(format!(
-                                    "Blocked by pre-flight simulation: {}",
-                                    outcome
-                                        .revert_reason
-                                        .clone()
-                                        .unwrap_or_else(|| "reverted".into())
-                                )),
-                                simulation: Some(outcome),
-                            },
-                        );
-                    }
-                    Some(outcome)
+                    let (s, n) = tokio::join!(
+                        Simulator::simulate_via_rpc(&pool, &sim_req),
+                        engine.get_nonce_fast(chain_id, &pool, &wallet_addr),
+                    );
+                    (Some(s), Some(n))
                 } else {
-                    None
+                    (
+                        None,
+                        Some(engine.get_nonce_fast(chain_id, &pool, &wallet_addr).await),
+                    )
                 };
+
+                if let Some(ref outcome) = sim
+                    && !outcome.success
+                {
+                    return (
+                        idx,
+                        WalletMintOutcome {
+                            wallet: wallet_addr,
+                            dry_run: is_dry_run,
+                            gas_limit: outcome.recommended_gas_limit,
+                            max_fee_gwei: gas_quote.max_fee_gwei,
+                            value_wei: value_wei.to_string(),
+                            mev_mode,
+                            tx_hash: None,
+                            nonce: None,
+                            error: Some(format!(
+                                "Blocked by pre-flight simulation: {}",
+                                outcome
+                                    .revert_reason
+                                    .clone()
+                                    .unwrap_or_else(|| "reverted".into())
+                            )),
+                            simulation: sim,
+                            submit_ms: Some(w_start.elapsed().as_millis() as u64),
+                        },
+                    );
+                }
 
                 let gas_limit = gas_limit_override
                     .or_else(|| sim.as_ref().map(|s| s.recommended_gas_limit))
@@ -1284,6 +1412,7 @@ impl MasterMintEngine {
                             value_wei: value_wei.to_string(),
                             mev_mode,
                             error: None,
+                            submit_ms: Some(w_start.elapsed().as_millis() as u64),
                         },
                     );
                 }
@@ -1304,11 +1433,12 @@ impl MasterMintEngine {
                                 value_wei: value_wei.to_string(),
                                 mev_mode,
                                 error: Some(err.to_string()),
+                                submit_ms: Some(w_start.elapsed().as_millis() as u64),
                             },
                         );
                     }
                 };
-                let nonce = match pool.transaction_count(&wallet_addr).await {
+                let nonce = match nonce_res.unwrap_or_else(|| Err(anyhow!("nonce fetch missing"))) {
                     Ok(n) => n,
                     Err(err) => {
                         return (
@@ -1324,6 +1454,7 @@ impl MasterMintEngine {
                                 value_wei: value_wei.to_string(),
                                 mev_mode,
                                 error: Some(format!("nonce fetch failed: {err}")),
+                                submit_ms: Some(w_start.elapsed().as_millis() as u64),
                             },
                         );
                     }
@@ -1353,6 +1484,7 @@ impl MasterMintEngine {
                                 value_wei: value_wei.to_string(),
                                 mev_mode,
                                 error: Some(format!("tx sign failed: {err}")),
+                                submit_ms: Some(w_start.elapsed().as_millis() as u64),
                             },
                         );
                     }
@@ -1362,8 +1494,14 @@ impl MasterMintEngine {
                     .broadcast_with_mev(chain_id, &pool, &signer, &signed.raw_tx, mev_mode)
                     .await
                 {
-                    Ok(h) => h,
+                    Ok(h) => {
+                        engine
+                            .record_nonce_sent(chain_id, &wallet_addr, nonce)
+                            .await;
+                        h
+                    }
                     Err(err) => {
+                        engine.invalidate_nonce(chain_id, &wallet_addr).await;
                         return (
                             idx,
                             WalletMintOutcome {
@@ -1377,10 +1515,12 @@ impl MasterMintEngine {
                                 value_wei: value_wei.to_string(),
                                 mev_mode,
                                 error: Some(format!("broadcast failed: {err}")),
+                                submit_ms: Some(w_start.elapsed().as_millis() as u64),
                             },
                         );
                     }
                 };
+                let submit_ms = w_start.elapsed().as_millis() as u64;
 
                 let now = Utc::now();
                 let tx_rec = TxRecord {
@@ -1423,6 +1563,7 @@ impl MasterMintEngine {
                         value_wei: value_wei.to_string(),
                         mev_mode,
                         error: None,
+                        submit_ms: Some(submit_ms),
                     },
                 )
             });
@@ -1454,6 +1595,7 @@ impl MasterMintEngine {
             total_value_wei: total_value_wei.to_string(),
             gas_quote,
             outcomes,
+            elapsed_ms: exec_start.elapsed().as_millis() as u64,
         };
 
         // Fire-and-forget Discord / Telegram webhook notification if configured
@@ -1701,6 +1843,9 @@ impl MasterMintEngine {
             );
         }
         req.wallet_addresses = eligible_addrs;
+        // Eligibility check already ran eth_call simulation seconds/ms ago for these exact wallets;
+        // skip the redundant second simulation so eligible-only mints broadcast immediately!
+        req.skip_simulation = true;
         self.execute_mint(req).await
     }
 

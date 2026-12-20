@@ -350,6 +350,9 @@ impl JsonRpcProvider {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(8))
             .connect_timeout(std::time::Duration::from_secs(3))
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(16)
+            .pool_idle_timeout(std::time::Duration::from_secs(90))
             .build()
             .context("failed to build JSON-RPC HTTP client")?;
         Ok(Self { url, client })

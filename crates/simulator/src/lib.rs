@@ -69,29 +69,44 @@ impl Simulator {
         .await
     }
 
-    /// Run RPC pre-flight simulation (`eth_call` + `eth_estimateGas`) with gas buffer.
+    /// Run RPC pre-flight simulation (`eth_call` + `eth_estimateGas` in parallel) with gas buffer.
+    /// When `req.gas_limit` is already known, skips `eth_estimateGas` completely to save an RPC round-trip.
     pub async fn simulate_via_rpc(
         chain: &dyn ChainReadProvider,
         req: &SimulationRequest,
     ) -> SimulationOutcome {
         let mut warnings = Vec::new();
-        let call_res = chain
-            .eth_call_with_from(Some(&req.from), &req.to, req.value_wei, &req.calldata_hex)
-            .await;
+        let (call_res, est_res) = if req.gas_limit.is_some() {
+            (
+                chain
+                    .eth_call_with_from(Some(&req.from), &req.to, req.value_wei, &req.calldata_hex)
+                    .await,
+                None,
+            )
+        } else {
+            let (c, e) = tokio::join!(
+                chain.eth_call_with_from(
+                    Some(&req.from),
+                    &req.to,
+                    req.value_wei,
+                    &req.calldata_hex
+                ),
+                chain.estimate_gas(Some(&req.from), &req.to, req.value_wei, &req.calldata_hex),
+            );
+            (c, Some(e))
+        };
 
         match call_res {
             Ok(ret_hex) => {
-                let gas_used = match chain
-                    .estimate_gas(Some(&req.from), &req.to, req.value_wei, &req.calldata_hex)
-                    .await
-                {
-                    Ok(g) => g,
-                    Err(err) => {
+                let gas_used = match est_res {
+                    Some(Ok(g)) => g,
+                    Some(Err(err)) => {
                         warnings.push(format!(
                             "eth_estimateGas failed ({err}); using fallback gas limit"
                         ));
                         req.gas_limit.unwrap_or(250_000)
                     }
+                    None => req.gas_limit.unwrap_or(250_000),
                 };
 
                 let buffered = apply_gas_buffer(gas_used, req.gas_buffer_pct);

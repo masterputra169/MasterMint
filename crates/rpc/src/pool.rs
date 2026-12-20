@@ -144,16 +144,34 @@ impl RpcPool {
 
     async fn try_each<T, F, Fut>(&self, mut op: F) -> anyhow::Result<T>
     where
+        T: Send + 'static,
         F: FnMut(JsonRpcProvider) -> Fut,
-        Fut: std::future::Future<Output = anyhow::Result<T>>,
+        Fut: std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
     {
-        let mut last_err = None;
+        if self.endpoints.len() == 1 {
+            return op(self.endpoints[0].1.clone()).await;
+        }
+        // Hedged parallel read across all healthy endpoints: return the fastest success
+        // immediately and abort slower in-flight requests.
+        let mut set = tokio::task::JoinSet::new();
         for (cfg, provider) in self.endpoints.iter() {
-            match op(provider.clone()).await {
-                Ok(val) => return Ok(val),
-                Err(err) => {
-                    tracing::warn!(endpoint = %cfg.label, error = %err, "RPC call failed, failing over");
+            let label = cfg.label.clone();
+            let fut = op(provider.clone());
+            set.spawn(async move { (label, fut.await) });
+        }
+        let mut last_err = None;
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok((_, Ok(val))) => {
+                    set.abort_all();
+                    return Ok(val);
+                }
+                Ok((label, Err(err))) => {
+                    tracing::warn!(endpoint = %label, error = %err, "hedged RPC read failed");
                     last_err = Some(err);
+                }
+                Err(join_err) => {
+                    last_err = Some(anyhow!("RPC read task panicked: {join_err}"));
                 }
             }
         }
