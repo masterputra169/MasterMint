@@ -451,6 +451,19 @@ impl RpcProviderPreset {
         }
     }
 
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Alchemy => "alchemy",
+            Self::Infura => "infura",
+            Self::Drpc => "drpc",
+            Self::Helius => "helius",
+        }
+    }
+
+    pub fn all() -> &'static [Self] {
+        &[Self::Alchemy, Self::Infura, Self::Drpc, Self::Helius]
+    }
+
     pub fn from_label(label: &str) -> Self {
         match label.trim().to_ascii_lowercase().as_str() {
             "infura" => Self::Infura,
@@ -1500,6 +1513,13 @@ impl MasterMintEngine {
             self.storage.upsert_rpc(&profile).await?;
             count += 1;
         }
+        // Persist this provider's API key separately in AppSettings so switching
+        // providers in the UI never leaks or overwrites another provider's key.
+        let mut settings = self.storage.load_settings().await?;
+        settings
+            .rpc_provider_keys
+            .insert(provider.slug().to_string(), api_key.trim().to_string());
+        self.storage.save_settings(&settings).await?;
         self.invalidate_chain_caches(None).await;
         self.emit_log(
             "INFO",
@@ -1509,6 +1529,39 @@ impl MasterMintEngine {
             ),
         );
         Ok(count)
+    }
+
+    /// Removes the saved API key and all preset RPC rows created for `provider`.
+    pub async fn remove_rpc_provider_preset(
+        &self,
+        provider: RpcProviderPreset,
+    ) -> anyhow::Result<usize> {
+        let mut settings = self.storage.load_settings().await?;
+        settings.rpc_provider_keys.remove(provider.slug());
+        self.storage.save_settings(&settings).await?;
+
+        let suffix = match provider {
+            RpcProviderPreset::Alchemy => "(Alchemy)",
+            RpcProviderPreset::Infura => "(Infura)",
+            RpcProviderPreset::Drpc => "(dRPC)",
+            RpcProviderPreset::Helius => "(Helius)",
+        };
+        let existing = self.storage.list_rpcs(None).await?;
+        let mut removed = 0usize;
+        for r in existing {
+            if r.label.ends_with(suffix) && self.storage.delete_rpc(r.id).await? {
+                removed += 1;
+            }
+        }
+        self.invalidate_chain_caches(None).await;
+        self.emit_log(
+            "INFO",
+            format!(
+                "Removed {} saved key and {removed} RPC endpoint(s)",
+                provider.label()
+            ),
+        );
+        Ok(removed)
     }
 
     pub async fn quote_gas(
@@ -6363,5 +6416,62 @@ mod tests {
         let balances = try_multicall3_eth_balances(&pool, &wallets).await.unwrap();
         assert_eq!(balances, vec![1u128, 255u128]);
         m.assert_calls(1);
+    }
+
+    #[tokio::test]
+    async fn rpc_provider_keys_persist_and_isolate_per_provider() {
+        let storage = Storage::open_in_memory().await.unwrap();
+        let engine = MasterMintEngine::new(storage, PathBuf::from("test-vault-unused.json"));
+
+        let n_alchemy = engine
+            .apply_rpc_provider_preset(RpcProviderPreset::Alchemy, "alc_secret_1")
+            .await
+            .unwrap();
+        assert!(n_alchemy >= 15);
+
+        let settings = engine.load_settings().await.unwrap();
+        assert_eq!(
+            settings
+                .rpc_provider_keys
+                .get("alchemy")
+                .map(String::as_str),
+            Some("alc_secret_1")
+        );
+        assert!(!settings.rpc_provider_keys.contains_key("drpc"));
+
+        let n_drpc = engine
+            .apply_rpc_provider_preset(RpcProviderPreset::Drpc, "drpc_secret_2")
+            .await
+            .unwrap();
+        assert!(n_drpc >= 10);
+
+        let settings2 = engine.load_settings().await.unwrap();
+        assert_eq!(
+            settings2
+                .rpc_provider_keys
+                .get("alchemy")
+                .map(String::as_str),
+            Some("alc_secret_1")
+        );
+        assert_eq!(
+            settings2.rpc_provider_keys.get("drpc").map(String::as_str),
+            Some("drpc_secret_2")
+        );
+
+        let removed = engine
+            .remove_rpc_provider_preset(RpcProviderPreset::Drpc)
+            .await
+            .unwrap();
+        assert_eq!(removed, n_drpc);
+
+        let settings3 = engine.load_settings().await.unwrap();
+        assert!(!settings3.rpc_provider_keys.contains_key("drpc"));
+        assert_eq!(
+            settings3
+                .rpc_provider_keys
+                .get("alchemy")
+                .map(String::as_str),
+            Some("alc_secret_1")
+        );
     }
 }

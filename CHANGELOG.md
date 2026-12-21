@@ -2,6 +2,15 @@
 
 All notable changes to **MasterMint** are documented in this file.
 
+## [0.1.2] - 2026-12-21
+
+### Fixed
+- **Per-Provider RPC API Key Isolation & Persistence**: Each 1-click RPC provider (`Alchemy`, `Infura`, `dRPC`, `Helius`) now saves and loads its own API key separately in `AppSettings::rpc_provider_keys`. Switching providers (e.g., `Alchemy` → `dRPC`) clears/swaps the input so one provider's key is never shown under another provider.
+
+### Added
+- Provider status pills (`✓` when configured), **Show/Hide** eye button, **Update Key**, and **Remove** actions inside **Quick-Configure RPC Provider**.
+- Automatic key backfill from existing `v0.1.1` preset RPC URLs on app load.
+
 ## [0.1.1] - 2026-12-20
 
 ### Added

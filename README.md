@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/masterputra169/MasterMint/releases/latest">
-    <img src="https://img.shields.io/badge/release-v0.1.1-10B981" alt="Latest Release v0.1.1" />
+    <img src="https://img.shields.io/badge/release-v0.1.2-10B981" alt="Latest Release v0.1.2" />
   </a>
   <img src="https://img.shields.io/badge/rust-1.100.1-orange" alt="Rust 1.100.1" />
   <img src="https://img.shields.io/badge/edition-2024-lightgrey" alt="Rust Edition 2024" />

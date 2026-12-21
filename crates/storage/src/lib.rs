@@ -70,6 +70,9 @@ pub struct AppSettings {
     pub auto_sweep_enabled: bool,
     #[serde(default)]
     pub auto_sweep_destination: Option<String>,
+    /// Saved API keys per 1-click RPC provider slug (`alchemy`, `infura`, `drpc`, `helius`).
+    #[serde(default)]
+    pub rpc_provider_keys: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for AppSettings {
@@ -90,6 +93,7 @@ impl Default for AppSettings {
             telegram_chat_id: None,
             auto_sweep_enabled: false,
             auto_sweep_destination: None,
+            rpc_provider_keys: std::collections::BTreeMap::new(),
         }
     }
 }

@@ -234,7 +234,9 @@ enum Message {
     DeleteRpc(Uuid),
     RpcProviderSelected(String),
     RpcProviderKeyChanged(String),
+    RpcProviderToggleShowKey,
     ApplyRpcProvider,
+    RemoveRpcProvider,
     SafetyMaxPriceChanged(String),
     SafetyMaxTotalChanged(String),
     SafetyMaxFeeGweiChanged(String),
@@ -590,6 +592,8 @@ struct MasterMintApp {
     // 1-click multi-chain RPC provider setup
     rpc_provider_choice: String,
     rpc_provider_key_input: String,
+    rpc_provider_keys: std::collections::BTreeMap<String, String>,
+    rpc_provider_show_key: bool,
 
     // Post-mint Auto-Sweep rule
     auto_sweep_enabled: bool,
@@ -775,6 +779,8 @@ impl MasterMintApp {
 
             rpc_provider_choice: "Alchemy".to_string(),
             rpc_provider_key_input: String::new(),
+            rpc_provider_keys: std::collections::BTreeMap::new(),
+            rpc_provider_show_key: false,
 
             auto_sweep_enabled: false,
             auto_sweep_dest_input: String::new(),
@@ -1170,6 +1176,48 @@ impl MasterMintApp {
                     .settings
                     .auto_sweep_destination
                     .clone()
+                    .unwrap_or_default();
+                let mut pkeys = data.settings.rpc_provider_keys.clone();
+                // Backfill keys from existing preset RPC URLs for users upgrading from v0.1.1.
+                for r in &self.rpcs {
+                    if !pkeys.contains_key("alchemy")
+                        && r.label.ends_with("(Alchemy)")
+                        && let Some(k) = r.http_url.split("/v2/").nth(1)
+                        && !k.trim().is_empty()
+                    {
+                        pkeys.insert("alchemy".to_string(), k.trim().to_string());
+                    } else if !pkeys.contains_key("infura")
+                        && r.label.ends_with("(Infura)")
+                        && let Some(k) = r.http_url.split("/v3/").nth(1)
+                        && !k.trim().is_empty()
+                    {
+                        pkeys.insert("infura".to_string(), k.trim().to_string());
+                    } else if !pkeys.contains_key("drpc")
+                        && r.label.ends_with("(dRPC)")
+                        && let Some(k) = r.http_url.split("dkey=").nth(1)
+                        && !k.trim().is_empty()
+                    {
+                        pkeys.insert(
+                            "drpc".to_string(),
+                            k.split('&').next().unwrap_or("").trim().to_string(),
+                        );
+                    } else if !pkeys.contains_key("helius")
+                        && r.label.ends_with("(Helius)")
+                        && let Some(k) = r.http_url.split("api-key=").nth(1)
+                        && !k.trim().is_empty()
+                    {
+                        pkeys.insert(
+                            "helius".to_string(),
+                            k.split('&').next().unwrap_or("").trim().to_string(),
+                        );
+                    }
+                }
+                self.rpc_provider_keys = pkeys;
+                let active_slug = RpcProviderPreset::from_label(&self.rpc_provider_choice).slug();
+                self.rpc_provider_key_input = self
+                    .rpc_provider_keys
+                    .get(active_slug)
+                    .cloned()
                     .unwrap_or_default();
                 self.settings = data.settings;
                 self.vault_unlocked = data.vault_unlocked;
@@ -2257,11 +2305,24 @@ impl MasterMintApp {
                 Task::none()
             }
             Message::RpcProviderSelected(v) => {
+                // Save any draft? Only swap strictly to the selected provider's saved key
+                // so switching Alchemy -> dRPC NEVER displays Alchemy's API key.
                 self.rpc_provider_choice = v;
+                let slug = RpcProviderPreset::from_label(&self.rpc_provider_choice).slug();
+                self.rpc_provider_key_input = self
+                    .rpc_provider_keys
+                    .get(slug)
+                    .cloned()
+                    .unwrap_or_default();
+                self.rpc_provider_show_key = false;
                 Task::none()
             }
             Message::RpcProviderKeyChanged(v) => {
                 self.rpc_provider_key_input = v;
+                Task::none()
+            }
+            Message::RpcProviderToggleShowKey => {
+                self.rpc_provider_show_key = !self.rpc_provider_show_key;
                 Task::none()
             }
             Message::ApplyRpcProvider => {
@@ -2269,7 +2330,11 @@ impl MasterMintApp {
                     return Task::none();
                 };
                 let provider = RpcProviderPreset::from_label(&self.rpc_provider_choice);
-                let api_key = self.rpc_provider_key_input.clone();
+                let api_key = self.rpc_provider_key_input.trim().to_string();
+                if !api_key.is_empty() {
+                    self.rpc_provider_keys
+                        .insert(provider.slug().to_string(), api_key.clone());
+                }
                 self.busy_ops += 1;
                 Task::perform(
                     async move {
@@ -2278,7 +2343,30 @@ impl MasterMintApp {
                             .await
                             .map_err(|e| e.to_string())?;
                         Ok(format!(
-                            "Configured {count} {} HTTP + WS RPC endpoint(s) at Priority 1",
+                            "Configured {count} {} HTTP + WS RPC endpoint(s) at Priority 1 (key saved)",
+                            provider.label()
+                        ))
+                    },
+                    Message::ActionFeedback,
+                )
+            }
+            Message::RemoveRpcProvider => {
+                let Some(engine) = self.engine.clone() else {
+                    return Task::none();
+                };
+                let provider = RpcProviderPreset::from_label(&self.rpc_provider_choice);
+                self.rpc_provider_keys.remove(provider.slug());
+                self.rpc_provider_key_input.clear();
+                self.rpc_provider_show_key = false;
+                self.busy_ops += 1;
+                Task::perform(
+                    async move {
+                        let removed = engine
+                            .remove_rpc_provider_preset(provider)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(format!(
+                            "Removed {} saved key and {removed} RPC endpoint(s)",
                             provider.label()
                         ))
                     },
@@ -8709,6 +8797,119 @@ impl MasterMintApp {
         .padding(20)
         .style(card_style);
 
+        let active_provider = RpcProviderPreset::from_label(&self.rpc_provider_choice);
+        let active_provider_saved = self
+            .rpc_provider_keys
+            .get(active_provider.slug())
+            .is_some_and(|k| !k.trim().is_empty());
+
+        let mut provider_pills = row![].spacing(6).align_y(Alignment::Center);
+        for &p in RpcProviderPreset::all() {
+            let is_selected = p == active_provider;
+            let is_saved = self
+                .rpc_provider_keys
+                .get(p.slug())
+                .is_some_and(|k| !k.trim().is_empty());
+            let label = if is_saved {
+                format!("{} ✓", p.label())
+            } else {
+                p.label().to_string()
+            };
+            provider_pills = provider_pills.push(
+                button(
+                    text(label)
+                        .size(11)
+                        .color(if is_selected {
+                            Color::from_rgb(0.02, 0.08, 0.06)
+                        } else if is_saved {
+                            ACCENT_MINT_BRIGHT
+                        } else {
+                            TEXT_SECONDARY
+                        })
+                        .wrapping(iced::widget::text::Wrapping::None),
+                )
+                .padding([4, 9])
+                .style(segment_button_style(is_selected))
+                .on_press(Message::RpcProviderSelected(p.label().to_string())),
+            );
+        }
+
+        let placeholder = if active_provider_saved {
+            format!("{} API key saved", active_provider.label())
+        } else {
+            format!("Paste {} API key...", active_provider.label())
+        };
+
+        let mut provider_input_row = row![
+            pick_list(
+                vec![
+                    "Alchemy".to_string(),
+                    "Infura".to_string(),
+                    "dRPC".to_string(),
+                    "Helius (Solana)".to_string(),
+                ],
+                Some(self.rpc_provider_choice.clone()),
+                Message::RpcProviderSelected,
+            )
+            .width(Length::Fixed(156.0))
+            .padding([8, 10])
+            .text_size(12)
+            .style(pick_list_style)
+            .menu_style(pick_menu_style),
+            text_input(&placeholder, &self.rpc_provider_key_input)
+                .secure(!self.rpc_provider_show_key)
+                .style(input_style)
+                .padding(9)
+                .on_input(Message::RpcProviderKeyChanged)
+                .width(Length::Fill),
+            button(if self.rpc_provider_show_key {
+                lucide::eye_off().size(13).color(TEXT_PRIMARY)
+            } else {
+                lucide::eye().size(13).color(TEXT_PRIMARY)
+            })
+            .padding([9, 10])
+            .style(secondary_button_style)
+            .on_press(Message::RpcProviderToggleShowKey),
+            button(
+                row![
+                    lucide::zap()
+                        .size(13)
+                        .color(Color::from_rgb(0.02, 0.08, 0.06)),
+                    text(if active_provider_saved {
+                        "Update Key"
+                    } else {
+                        "Apply All Chains"
+                    })
+                    .size(12),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .padding([9, 14])
+            .style(primary_button_style)
+            .on_press(Message::ApplyRpcProvider),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if active_provider_saved {
+            provider_input_row = provider_input_row.push(
+                button(
+                    row![
+                        lucide::trash()
+                            .size(12)
+                            .color(Color::from_rgb(0.98, 0.65, 0.65)),
+                        text("Remove").size(12),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([9, 12])
+                .style(danger_button_style)
+                .on_press(Message::RemoveRpcProvider),
+            );
+        }
+
         let quick_provider_box = container(
             column![
                 row![
@@ -8717,51 +8918,12 @@ impl MasterMintApp {
                         .size(13)
                         .color(TEXT_PRIMARY),
                     Space::new().width(Length::Fill),
-                    text("Auto-sets HTTP + WSS at Priority 1 (keeps PublicNode/dRPC as failover)")
-                        .size(11)
-                        .color(TEXT_MUTED),
+                    provider_pills,
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
-                row![
-                    pick_list(
-                        vec![
-                            "Alchemy".to_string(),
-                            "Infura".to_string(),
-                            "dRPC".to_string(),
-                            "Helius (Solana)".to_string(),
-                        ],
-                        Some(self.rpc_provider_choice.clone()),
-                        Message::RpcProviderSelected,
-                    )
-                    .width(Length::Fixed(160.0))
-                    .padding([8, 10])
-                    .text_size(12)
-                    .style(pick_list_style)
-                    .menu_style(pick_menu_style),
-                    text_input("Paste provider API key...", &self.rpc_provider_key_input)
-                        .secure(true)
-                        .style(input_style)
-                        .padding(9)
-                        .on_input(Message::RpcProviderKeyChanged)
-                        .width(Length::Fill),
-                    button(
-                        row![
-                            lucide::zap()
-                                .size(13)
-                                .color(Color::from_rgb(0.02, 0.08, 0.06)),
-                            text("Apply All Chains").size(12),
-                        ]
-                        .spacing(5)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([9, 14])
-                    .style(primary_button_style)
-                    .on_press(Message::ApplyRpcProvider),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                text("Tip: QuickNode uses unique per-chain URLs — paste them in the manual Add RPC row below.")
+                provider_input_row,
+                text("Each provider stores its own API key separately — switching providers only shows that provider's saved key. QuickNode uses per-chain URLs (use manual Add RPC below).")
                     .size(11)
                     .color(TEXT_MUTED),
             ]
