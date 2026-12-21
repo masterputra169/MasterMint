@@ -9018,7 +9018,7 @@ impl MasterMintApp {
                         TEXT_SECONDARY
                     })),
                     container(latency_bar(
-                        format!("{} ({}){ws_tag}", r.label, r.http_url),
+                        format!("{} ({}){ws_tag}", r.label, mask_rpc_url(&r.http_url)),
                         r.last_latency_ms,
                         r.enabled,
                         None,
@@ -10167,6 +10167,18 @@ fn paired_chain_slug(current_slug: &str, want_testnet: bool) -> Option<String> {
         _ => return None,
     };
     Some(pair.to_string())
+}
+
+fn mask_rpc_url(url: &str) -> String {
+    for marker in ["/v2/", "/v3/", "dkey=", "api-key=", "token="] {
+        if let Some(pos) = url.find(marker) {
+            let prefix = &url[..pos + marker.len()];
+            let rest = &url[pos + marker.len()..];
+            let suffix = rest.find('&').map(|i| &rest[i..]).unwrap_or("");
+            return format!("{prefix}••••••••{suffix}");
+        }
+    }
+    url.to_string()
 }
 
 fn open_external_url(url: &str) {
