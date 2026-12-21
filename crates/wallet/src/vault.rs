@@ -417,6 +417,41 @@ pub fn delete_vault_password_from_keyring() -> WalletResult<()> {
     }
 }
 
+const RPC_KEYRING_SERVICE: &str = "io.mastermint.rpc";
+
+/// Stores an RPC provider API key in the OS Credential Manager under `io.mastermint.rpc`.
+pub fn store_rpc_key_in_keyring(provider_slug: &str, api_key: &str) -> WalletResult<()> {
+    let user = provider_slug.trim().to_ascii_lowercase();
+    let entry = keyring::Entry::new(RPC_KEYRING_SERVICE, &user)
+        .map_err(|e| WalletError::DecryptFailed(format!("keyring init: {e}")))?;
+    entry
+        .set_password(api_key.trim())
+        .map_err(|e| WalletError::DecryptFailed(format!("keyring save: {e}")))
+}
+
+/// Loads an RPC provider API key from the OS Credential Manager if present.
+pub fn load_rpc_key_from_keyring(provider_slug: &str) -> WalletResult<Option<SecretString>> {
+    let user = provider_slug.trim().to_ascii_lowercase();
+    let entry = keyring::Entry::new(RPC_KEYRING_SERVICE, &user)
+        .map_err(|e| WalletError::DecryptFailed(format!("keyring init: {e}")))?;
+    match entry.get_password() {
+        Ok(val) => Ok(Some(SecretString::from(val))),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(WalletError::DecryptFailed(format!("keyring read: {e}"))),
+    }
+}
+
+/// Deletes an RPC provider API key from the OS Credential Manager if present.
+pub fn delete_rpc_key_from_keyring(provider_slug: &str) -> WalletResult<()> {
+    let user = provider_slug.trim().to_ascii_lowercase();
+    let entry = keyring::Entry::new(RPC_KEYRING_SERVICE, &user)
+        .map_err(|e| WalletError::DecryptFailed(format!("keyring init: {e}")))?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(WalletError::DecryptFailed(format!("keyring delete: {e}"))),
+    }
+}
+
 // ---- BIP-39 / BIP-44 HD Wallet Derivation (m/44'/60'/0'/0/{index}) ----
 
 pub struct DerivedWallet {

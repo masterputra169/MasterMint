@@ -20,10 +20,10 @@ use engine::solana_mint::{
     CandyMachineInfo, DEFAULT_SOLANA_MAINNET_RPC, SolanaKeypair, SolanaMintRequest,
 };
 use engine::{
-    ApprovalMatrixReport, BackrunReport, BackrunRequest, EligibilityReport, GasQuoteReport,
-    MasterMintEngine, MintExecutionReport, MintExecutionRequest, NftPreview, NftSweepRequest,
-    OPENSEA_CONDUIT_ADDRESS, PortfolioPnlReport, RpcProviderPreset, TxStatusReport,
-    UpdateCheckResult, WalletBalanceReport,
+    ApprovalMatrixReport, BackrunReport, BackrunRequest, DownloadedUpdate, EligibilityReport,
+    GasQuoteReport, MasterMintEngine, MintExecutionReport, MintExecutionRequest, NftPreview,
+    NftSweepRequest, OPENSEA_CONDUIT_ADDRESS, PortfolioPnlReport, RpcProviderPreset,
+    TxStatusReport, UpdateCheckResult, WalletBalanceReport, download_and_verify_github_release,
 };
 use iced::keyboard;
 use iced::widget::{
@@ -297,6 +297,10 @@ enum Message {
     // Solana Geyser / Enhanced WS Stream UI
     SolStreamWsChanged(String),
     SolStreamPreview,
+    StartSolStream,
+    StopSolStream,
+    DownloadVerifiedUpdate,
+    UpdateDownloadFinished(Result<DownloadedUpdate, String>),
 
     // Artemis Backrun
     BackrunDeployerChanged(String),
@@ -609,9 +613,17 @@ struct MasterMintApp {
     mev_bundle_relay_input: String,
     adv_exec_output: String,
 
-    // Solana Geyser / Enhanced WS Stream preview
+    // Solana Geyser / Enhanced WS Stream preview & live runner
     sol_stream_ws_input: String,
     sol_stream_output: String,
+    sol_stream_rx: Option<tokio::sync::mpsc::Receiver<engine::solana_mint::GeyserEvent>>,
+    sol_stream_abort: Option<tokio::task::AbortHandle>,
+    sol_stream_active: bool,
+    sol_stream_last_slot: Option<u64>,
+    sol_stream_event_count: u64,
+    sol_stream_logs: Vec<String>,
+    downloading_update: bool,
+    downloaded_update: Option<DownloadedUpdate>,
 }
 
 impl MasterMintApp {
@@ -796,6 +808,14 @@ impl MasterMintApp {
 
             sol_stream_ws_input: "wss://api.mainnet-beta.solana.com".to_string(),
             sol_stream_output: "Preview Yellowstone Geyser gRPC & enhanced WS subscription payloads (slotSubscribe, accountSubscribe, logsSubscribe).".to_string(),
+            sol_stream_rx: None,
+            sol_stream_abort: None,
+            sol_stream_active: false,
+            sol_stream_last_slot: None,
+            sol_stream_event_count: 0,
+            sol_stream_logs: Vec::new(),
+            downloading_update: false,
+            downloaded_update: None,
         };
 
         let init_task = Task::perform(
@@ -1177,7 +1197,13 @@ impl MasterMintApp {
                     .auto_sweep_destination
                     .clone()
                     .unwrap_or_default();
-                let mut pkeys = data.settings.rpc_provider_keys.clone();
+                let mut pkeys = MasterMintEngine::load_rpc_keys_from_os_keyring();
+                // Merge any legacy keys from SQLite settings as fallback.
+                for (k, v) in &data.settings.rpc_provider_keys {
+                    if !pkeys.contains_key(k) && !v.trim().is_empty() {
+                        pkeys.insert(k.clone(), v.clone());
+                    }
+                }
                 // Backfill keys from existing preset RPC URLs for users upgrading from v0.1.1.
                 for r in &self.rpcs {
                     if !pkeys.contains_key("alchemy")
@@ -2331,9 +2357,13 @@ impl MasterMintApp {
                 };
                 let provider = RpcProviderPreset::from_label(&self.rpc_provider_choice);
                 let api_key = self.rpc_provider_key_input.trim().to_string();
+                let mut keyring_note = "";
                 if !api_key.is_empty() {
                     self.rpc_provider_keys
                         .insert(provider.slug().to_string(), api_key.clone());
+                    if MasterMintEngine::store_rpc_key_in_os_keyring(provider, &api_key).is_ok() {
+                        keyring_note = " + OS Keyring";
+                    }
                 }
                 self.busy_ops += 1;
                 Task::perform(
@@ -2343,7 +2373,7 @@ impl MasterMintApp {
                             .await
                             .map_err(|e| e.to_string())?;
                         Ok(format!(
-                            "Configured {count} {} HTTP + WS RPC endpoint(s) at Priority 1 (key saved)",
+                            "Configured {count} {} HTTP + WS RPC endpoint(s) at Priority 1 (saved{keyring_note})",
                             provider.label()
                         ))
                     },
@@ -2356,6 +2386,7 @@ impl MasterMintApp {
                 };
                 let provider = RpcProviderPreset::from_label(&self.rpc_provider_choice);
                 self.rpc_provider_keys.remove(provider.slug());
+                let _ = MasterMintEngine::delete_rpc_key_from_os_keyring(provider);
                 self.rpc_provider_key_input.clear();
                 self.rpc_provider_show_key = false;
                 self.busy_ops += 1;
@@ -2914,6 +2945,113 @@ impl MasterMintApp {
                     "Generated {} Solana stream subscription frame(s)",
                     ws_frames.len()
                 );
+                Task::none()
+            }
+            Message::StartSolStream => {
+                if let Some(handle) = self.sol_stream_abort.take() {
+                    handle.abort();
+                }
+                let watch_accounts = if self.sol_cm_input.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![self.sol_cm_input.trim().to_string()]
+                };
+                let cfg = engine::solana_mint::GeyserStreamConfig {
+                    ws_url: self.sol_stream_ws_input.trim().to_string(),
+                    x_token: None,
+                    commitment: engine::solana_mint::GeyserCommitment::Processed,
+                    watch_accounts,
+                    watch_programs: vec![
+                        engine::solana_mint::CANDY_MACHINE_V3_PROGRAM_ID.to_string(),
+                    ],
+                };
+                match engine::solana_mint::spawn_solana_stream(cfg) {
+                    Ok((rx, handle)) => {
+                        self.sol_stream_rx = Some(rx);
+                        self.sol_stream_abort = Some(handle.abort_handle());
+                        self.sol_stream_active = true;
+                        self.sol_stream_event_count = 0;
+                        self.sol_stream_last_slot = None;
+                        self.sol_stream_logs.clear();
+                        self.sol_stream_logs
+                            .push(format!("Connected to {}", self.sol_stream_ws_input.trim()));
+                        self.status_banner = "Solana live WS stream started".to_string();
+                        self.push_toast(
+                            ToastLevel::Info,
+                            "Solana Stream Active",
+                            "Streaming slots & Candy Machine updates",
+                        );
+                    }
+                    Err(e) => {
+                        self.sol_stream_active = false;
+                        self.status_banner = format!("Solana stream error: {e}");
+                        self.push_toast(ToastLevel::Error, "Solana Stream Error", e.to_string());
+                    }
+                }
+                Task::none()
+            }
+            Message::StopSolStream => {
+                if let Some(handle) = self.sol_stream_abort.take() {
+                    handle.abort();
+                }
+                self.sol_stream_rx = None;
+                self.sol_stream_active = false;
+                self.sol_stream_logs
+                    .push("Stream stopped by user".to_string());
+                self.status_banner = "Solana live WS stream stopped".to_string();
+                Task::none()
+            }
+            Message::DownloadVerifiedUpdate => {
+                let repo = if self.github_repo_input.trim().is_empty() {
+                    DEFAULT_GITHUB_REPO.to_string()
+                } else {
+                    self.github_repo_input.trim().to_string()
+                };
+                let dest_dir = std::env::var_os("USERPROFILE")
+                    .map(|p| std::path::PathBuf::from(p).join("Downloads"))
+                    .filter(|p| p.exists())
+                    .unwrap_or_else(|| std::path::PathBuf::from("."));
+                self.downloading_update = true;
+                self.downloaded_update = None;
+                self.busy_ops += 1;
+                self.status_banner =
+                    "Downloading & verifying MasterMint-Setup.exe SHA-256...".into();
+                Task::perform(
+                    async move {
+                        download_and_verify_github_release(
+                            env!("CARGO_PKG_VERSION"),
+                            &repo,
+                            "MasterMint-Setup.exe",
+                            &dest_dir,
+                        )
+                        .await
+                        .map_err(|e| e.to_string())
+                    },
+                    Message::UpdateDownloadFinished,
+                )
+            }
+            Message::UpdateDownloadFinished(Ok(dl)) => {
+                self.downloading_update = false;
+                self.busy_ops = self.busy_ops.saturating_sub(1);
+                let msg = format!(
+                    "Verified {} ({:.2} MB) — SHA-256 OK: {}… saved to {}",
+                    dl.version,
+                    dl.size_bytes as f64 / (1024.0 * 1024.0),
+                    &dl.sha256_hex[..12.min(dl.sha256_hex.len())],
+                    dl.file_path
+                );
+                self.status_banner = msg.clone();
+                self.push_log(msg.clone());
+                self.push_toast(ToastLevel::Success, "Update Verified (SHA-256)", msg);
+                self.downloaded_update = Some(dl);
+                Task::none()
+            }
+            Message::UpdateDownloadFinished(Err(err)) => {
+                self.downloading_update = false;
+                self.busy_ops = self.busy_ops.saturating_sub(1);
+                self.status_banner = format!("Update download failed: {err}");
+                self.push_log(format!("ERROR update download: {err}"));
+                self.push_toast(ToastLevel::Error, "Update Verification Failed", err);
                 Task::none()
             }
             Message::AutoTxStatusResult(hash, res) => {
@@ -4587,6 +4725,56 @@ impl MasterMintApp {
                 };
 
                 let mut tasks: Vec<Task<Message>> = Vec::new();
+
+                // 0. Drain live Solana WS stream events (non-blocking).
+                if let Some(rx) = self.sol_stream_rx.as_mut() {
+                    let mut drained = 0usize;
+                    while drained < 20 {
+                        match rx.try_recv() {
+                            Ok(ev) => {
+                                drained += 1;
+                                self.sol_stream_event_count += 1;
+                                let line = match ev {
+                                    engine::solana_mint::GeyserEvent::SlotUpdate {
+                                        slot,
+                                        recv_elapsed_us,
+                                        ..
+                                    } => {
+                                        self.sol_stream_last_slot = Some(slot);
+                                        format!("[slot #{slot}] +{recv_elapsed_us}us")
+                                    }
+                                    engine::solana_mint::GeyserEvent::AccountChanged {
+                                        slot,
+                                        lamports,
+                                        recv_elapsed_us,
+                                        ..
+                                    } => format!(
+                                        "[account slot #{slot}] lamports={lamports:?} +{recv_elapsed_us}us"
+                                    ),
+                                    engine::solana_mint::GeyserEvent::ProgramLog {
+                                        slot,
+                                        signature,
+                                        logs,
+                                        ..
+                                    } => format!(
+                                        "[log slot #{slot}] sig={} ({} lines)",
+                                        short_addr(&signature),
+                                        logs.len()
+                                    ),
+                                    engine::solana_mint::GeyserEvent::Disconnected(msg) => {
+                                        format!("[warn] {msg}")
+                                    }
+                                };
+                                self.sol_stream_logs.push(line);
+                                if self.sol_stream_logs.len() > 24 {
+                                    let drop_n = self.sol_stream_logs.len() - 24;
+                                    self.sol_stream_logs.drain(0..drop_n);
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
 
                 // 1. Auto-poll on-chain receipts for every Pending tx (max 6 concurrent).
                 for tx in &self.txs {
@@ -7361,14 +7549,41 @@ impl MasterMintApp {
                 .style(elevated_card_style),
         );
 
+        let stream_status_label = if self.sol_stream_active {
+            match self.sol_stream_last_slot {
+                Some(s) => format!("LIVE · slot #{s} · {} events", self.sol_stream_event_count),
+                None => "LIVE · connecting...".to_string(),
+            }
+        } else {
+            "Stopped".to_string()
+        };
+        let stream_status_color = if self.sol_stream_active {
+            ACCENT_MINT_BRIGHT
+        } else {
+            TEXT_MUTED
+        };
+
+        let stream_log_text = if self.sol_stream_logs.is_empty() {
+            self.sol_stream_output.clone()
+        } else {
+            self.sol_stream_logs.join("\n")
+        };
+
         sol_col = sol_col.push(
             container(
                 column![
                     row![
                         lucide::activity().size(14).color(ACCENT_MINT_BRIGHT),
-                        text("Yellowstone Geyser gRPC & Enhanced WS Stream Config")
+                        text("Yellowstone Geyser gRPC & Live Solana WS Stream")
                             .size(13)
                             .color(TEXT_PRIMARY),
+                        container(
+                            text(stream_status_label)
+                                .size(10)
+                                .color(stream_status_color)
+                        )
+                        .padding([2, 7])
+                        .style(status_pill_style(stream_status_color)),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
@@ -7381,14 +7596,25 @@ impl MasterMintApp {
                         .padding(8)
                         .on_input(Message::SolStreamWsChanged)
                         .width(Length::Fill),
-                        button(text("Generate Stream Payload").size(12))
+                        if self.sol_stream_active {
+                            button(text("Stop Stream").size(12))
+                                .padding([8, 12])
+                                .style(danger_button_style)
+                                .on_press(Message::StopSolStream)
+                        } else {
+                            button(text("Start Live Stream").size(12))
+                                .padding([8, 12])
+                                .style(primary_button_style)
+                                .on_press(Message::StartSolStream)
+                        },
+                        button(text("Filter Payload").size(12))
                             .padding([8, 12])
                             .style(secondary_button_style)
                             .on_press(Message::SolStreamPreview),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
-                    text(&self.sol_stream_output).size(11).color(TEXT_MUTED),
+                    text(stream_log_text).size(11).color(TEXT_MUTED),
                 ]
                 .spacing(8),
             )
@@ -9494,6 +9720,29 @@ impl MasterMintApp {
                 .spacing(8)
                 .align_y(Alignment::Center);
 
+                if status.update_available {
+                    status_row = status_row.push(
+                        button(
+                            row![
+                                lucide::download()
+                                    .size(12)
+                                    .color(Color::from_rgb(0.02, 0.08, 0.06)),
+                                text(if self.downloading_update {
+                                    "Verifying..."
+                                } else {
+                                    "Download & Verify SHA-256"
+                                })
+                                .size(11),
+                            ]
+                            .spacing(4)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([5, 10])
+                        .style(primary_button_style)
+                        .on_press(Message::DownloadVerifiedUpdate),
+                    );
+                }
+
                 if let Some(url) = &status.release_url {
                     status_row = status_row.push(
                         button(
@@ -9511,6 +9760,16 @@ impl MasterMintApp {
                 }
 
                 let mut box_col = column![status_row].spacing(6);
+                if let Some(dl) = &self.downloaded_update {
+                    box_col = box_col.push(
+                        text(format!(
+                            "Verified download: {}  (SHA-256: {})",
+                            dl.file_path, dl.sha256_hex
+                        ))
+                        .size(11)
+                        .color(ACCENT_MINT_BRIGHT),
+                    );
+                }
                 if let Some(notes) = &status.release_notes {
                     box_col = box_col.push(text(notes).size(11).color(TEXT_SECONDARY));
                 }

@@ -7,8 +7,9 @@ pub use eip7702::{
 };
 pub use vault::{
     DerivedWallet, DisperseRecipient, EncryptedVaultFile, Vault, VaultEntryMeta,
-    compute_sweep_amount, delete_vault_password_from_keyring, derive_hd_wallets, generate_mnemonic,
-    load_vault_password_from_keyring, store_vault_password_in_keyring,
+    compute_sweep_amount, delete_rpc_key_from_keyring, delete_vault_password_from_keyring,
+    derive_hd_wallets, generate_mnemonic, load_rpc_key_from_keyring,
+    load_vault_password_from_keyring, store_rpc_key_in_keyring, store_vault_password_in_keyring,
 };
 
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -1,4 +1,4 @@
-name: Release Windows EXEs
+name: Release Multi-Platform Binaries
 
 on:
   push:
@@ -55,7 +55,7 @@ jobs:
           }
           $lines | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding UTF8
 
-      - name: Upload workflow artifacts
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: mastermint-windows-exes
@@ -65,7 +65,7 @@ jobs:
             dist/MasterMint-Setup.exe
             dist/SHA256SUMS.txt
 
-      - name: Publish GitHub Release assets
+      - name: Publish Windows Release assets
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
@@ -75,3 +75,48 @@ jobs:
             dist/MasterMint-Setup.exe
             dist/SHA256SUMS.txt
           generate_release_notes: true
+
+  build-cli-unix:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: mastermint-cli-linux-x64.tar.gz
+          - os: macos-latest
+            artifact: mastermint-cli-macos-arm64.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build mastermint CLI (release)
+        run: cargo build --release --bin mastermint
+
+      - name: Package CLI archive
+        run: |
+          mkdir -p dist-unix
+          tar -czf "dist-unix/${{ matrix.artifact }}" -C target/release mastermint
+          sha256sum "dist-unix/${{ matrix.artifact }}" > "dist-unix/${{ matrix.artifact }}.sha256" 2>/dev/null || shasum -a 256 "dist-unix/${{ matrix.artifact }}" > "dist-unix/${{ matrix.artifact }}.sha256"
+
+      - name: Upload Unix CLI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            dist-unix/${{ matrix.artifact }}
+            dist-unix/${{ matrix.artifact }}.sha256
+
+      - name: Publish Unix CLI Release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist-unix/${{ matrix.artifact }}
+            dist-unix/${{ matrix.artifact }}.sha256

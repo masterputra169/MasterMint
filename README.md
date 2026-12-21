@@ -10,11 +10,26 @@
 
 <p align="center">
   <a href="https://github.com/masterputra169/MasterMint/releases/latest">
-    <img src="https://img.shields.io/badge/release-v0.1.2-10B981" alt="Latest Release v0.1.2" />
+    <img src="https://img.shields.io/github/v/release/masterputra169/MasterMint?color=10B981&label=release" alt="Latest Release" />
+  </a>
+  <a href="https://github.com/masterputra169/MasterMint/releases">
+    <img src="https://img.shields.io/github/downloads/masterputra169/MasterMint/total?color=3B82F6" alt="Total Downloads" />
+  </a>
+  <a href="https://github.com/masterputra169/MasterMint/actions/workflows/ci.yml">
+    <img src="https://github.com/masterputra169/MasterMint/actions/workflows/ci.yml/badge.svg" alt="CI Status" />
+  </a>
+  <a href="https://github.com/masterputra169/MasterMint/stargazers">
+    <img src="https://img.shields.io/github/stars/masterputra169/MasterMint?style=flat&color=F59E0B" alt="GitHub Stars" />
   </a>
   <img src="https://img.shields.io/badge/rust-1.100.1-orange" alt="Rust 1.100.1" />
-  <img src="https://img.shields.io/badge/edition-2024-lightgrey" alt="Rust Edition 2024" />
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" />
+</p>
+
+<p align="center">
+  <a href="docs/GUIDE.md">Beginner Guide</a> ·
+  <a href="docs/MCP.md">AI Agent & CLI Guide</a> ·
+  <a href="SECURITY.md">Security Policy</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
 </p>
 
 ---

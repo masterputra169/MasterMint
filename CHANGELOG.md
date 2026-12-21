@@ -2,6 +2,20 @@
 
 All notable changes to **MasterMint** are documented in this file.
 
+## [0.2.0] - 2026-12-21
+
+### Added
+- **Live Solana Enhanced WS Stream Runner (GUI)**: Start/stop real-time `slotSubscribe`, `accountSubscribe`, and `logsSubscribe` streams directly inside **Solana & BTC**, displaying live slot numbers, event count, and microsecond latency without blocking the UI.
+- **In-App Verified Update Downloader (`SHA256SUMS.txt`)**: Clicking **Download & Verify SHA-256** downloads `MasterMint-Setup.exe` from GitHub Releases and refuses to save the file if its SHA-256 checksum fails verification.
+- **OS Credential Manager Storage for RPC API Keys**: Saved RPC provider keys (`Alchemy`, `Infura`, `dRPC`, `Helius`) are now persisted encrypted inside the OS keyring (`io.mastermint.rpc`).
+- **Multi-Platform CLI Releases**: Added Linux (`x64`) and macOS (`arm64`) `mastermint` CLI archives to GitHub Actions releases.
+- **AI Agent & CLI Guide**: Added [`docs/MCP.md`](docs/MCP.md) with structured `--json` automation recipes.
+- **Dynamic Public Badges**: Updated `README.md` with live release, download, CI status, and star badges.
+
+### Security
+- Masked API keys (`••••••••`) inside displayed RPC pool URLs (`mask_rpc_url`).
+- Added MIT `LICENSE`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, and GitHub Issue templates.
+
 ## [0.1.2] - 2026-12-21
 
 ### Fixed

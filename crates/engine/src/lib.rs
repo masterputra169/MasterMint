@@ -1564,6 +1564,34 @@ impl MasterMintEngine {
         Ok(removed)
     }
 
+    /// Saves a provider RPC API key into the OS Credential Manager (`io.mastermint.rpc`).
+    pub fn store_rpc_key_in_os_keyring(
+        provider: RpcProviderPreset,
+        api_key: &str,
+    ) -> anyhow::Result<()> {
+        wallet::store_rpc_key_in_keyring(provider.slug(), api_key).map_err(Into::into)
+    }
+
+    /// Loads all saved RPC provider keys from the OS Credential Manager (`io.mastermint.rpc`).
+    pub fn load_rpc_keys_from_os_keyring() -> std::collections::BTreeMap<String, String> {
+        use secrecy::ExposeSecret;
+        let mut out = std::collections::BTreeMap::new();
+        for &p in RpcProviderPreset::all() {
+            if let Ok(Some(sec)) = wallet::load_rpc_key_from_keyring(p.slug()) {
+                let val = sec.expose_secret().trim().to_string();
+                if !val.is_empty() {
+                    out.insert(p.slug().to_string(), val);
+                }
+            }
+        }
+        out
+    }
+
+    /// Deletes a provider RPC API key from the OS Credential Manager (`io.mastermint.rpc`).
+    pub fn delete_rpc_key_from_os_keyring(provider: RpcProviderPreset) -> anyhow::Result<()> {
+        wallet::delete_rpc_key_from_keyring(provider.slug()).map_err(Into::into)
+    }
+
     pub async fn quote_gas(
         &self,
         chain_id: u64,
@@ -5740,6 +5768,147 @@ pub async fn check_github_release(
     })
 }
 
+/// Verified release download result returned by [`download_and_verify_github_release`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadedUpdate {
+    pub version: String,
+    pub file_path: String,
+    pub sha256_hex: String,
+    pub verified: bool,
+    pub size_bytes: usize,
+}
+
+/// Looks up the expected lowercase SHA-256 hex digest for `asset_name` inside `SHA256SUMS.txt`.
+pub fn parse_sha256sums(sums_text: &str, asset_name: &str) -> Option<String> {
+    let want = asset_name.trim().to_ascii_lowercase();
+    for line in sums_text.lines() {
+        let trimmed = line.trim().trim_start_matches('\u{feff}');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*').to_ascii_lowercase();
+        if (name == want || name.ends_with(&format!("/{want}")))
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Returns `true` iff the SHA-256 digest of `bytes` matches `expected_hex` (case-insensitive).
+pub fn verify_sha256_hex(bytes: &[u8], expected_hex: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    let actual = hex::encode(Sha256::digest(bytes));
+    actual.eq_ignore_ascii_case(expected_hex.trim())
+}
+
+/// Downloads the specified asset (e.g. `MasterMint-Setup.exe`) and `SHA256SUMS.txt` from the
+/// latest GitHub Release, verifies the exact SHA-256 hash, and writes the verified binary to `dest_dir`.
+pub async fn download_and_verify_github_release(
+    current_version: &str,
+    repo: &str,
+    asset_name: &str,
+    dest_dir: &std::path::Path,
+) -> anyhow::Result<DownloadedUpdate> {
+    let normalized =
+        normalize_github_repo(repo).ok_or_else(|| anyhow!("invalid GitHub repository `{repo}`"))?;
+    let api_url = format!("https://api.github.com/repos/{normalized}/releases/latest");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .user_agent(format!("MasterMint/{current_version}"))
+        .build()?;
+
+    let release: serde_json::Value = client
+        .get(&api_url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .with_context(|| format!("failed to fetch latest release metadata for {normalized}"))?
+        .error_for_status()
+        .context("GitHub release API returned error")?
+        .json()
+        .await?;
+
+    let tag = release
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("latest")
+        .to_string();
+    let assets = release
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("release {tag} contains no downloadable assets"))?;
+
+    let asset_url = assets
+        .iter()
+        .find(|a| {
+            a.get("name")
+                .and_then(|n| n.as_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(asset_name))
+        })
+        .and_then(|a| a.get("browser_download_url"))
+        .and_then(|u| u.as_str())
+        .ok_or_else(|| anyhow!("asset `{asset_name}` not found in release {tag}"))?;
+
+    let sums_url = assets
+        .iter()
+        .find(|a| {
+            a.get("name")
+                .and_then(|n| n.as_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("SHA256SUMS.txt"))
+        })
+        .and_then(|a| a.get("browser_download_url"))
+        .and_then(|u| u.as_str())
+        .ok_or_else(|| {
+            anyhow!("SHA256SUMS.txt missing from release {tag} — refusing unverified download")
+        })?;
+
+    let sums_text = client
+        .get(sums_url)
+        .send()
+        .await
+        .context("failed to download SHA256SUMS.txt")?
+        .error_for_status()
+        .context("SHA256SUMS.txt HTTP error")?
+        .text()
+        .await?;
+
+    let expected_hash = parse_sha256sums(&sums_text, asset_name)
+        .ok_or_else(|| anyhow!("no SHA-256 entry for `{asset_name}` inside SHA256SUMS.txt"))?;
+
+    let bytes = client
+        .get(asset_url)
+        .send()
+        .await
+        .with_context(|| format!("failed to download `{asset_name}`"))?
+        .error_for_status()
+        .with_context(|| format!("HTTP error downloading `{asset_name}`"))?
+        .bytes()
+        .await?;
+
+    if !verify_sha256_hex(&bytes, &expected_hash) {
+        bail!("SHA-256 verification FAILED for `{asset_name}` — downloaded file rejected!");
+    }
+
+    std::fs::create_dir_all(dest_dir)
+        .with_context(|| format!("failed to create download dir {}", dest_dir.display()))?;
+    let out_path = dest_dir.join(asset_name);
+    std::fs::write(&out_path, &bytes)
+        .with_context(|| format!("failed to write {}", out_path.display()))?;
+
+    Ok(DownloadedUpdate {
+        version: tag,
+        file_path: out_path.display().to_string(),
+        sha256_hex: expected_hash,
+        verified: true,
+        size_bytes: bytes.len(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6473,5 +6642,22 @@ mod tests {
                 .map(String::as_str),
             Some("alc_secret_1")
         );
+    }
+
+    #[test]
+    fn sha256sums_parser_and_verifier_catch_tampering() {
+        let payload = b"MasterMint verified installer payload";
+        let sums = "\u{feff}e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  other.exe\n\
+                    aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  MasterMint-Setup.exe\n";
+        assert_eq!(
+            parse_sha256sums(sums, "MasterMint-Setup.exe").as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert!(parse_sha256sums(sums, "missing.exe").is_none());
+
+        use sha2::{Digest, Sha256};
+        let good = hex::encode(Sha256::digest(payload));
+        assert!(verify_sha256_hex(payload, &good));
+        assert!(!verify_sha256_hex(b"tampered!", &good));
     }
 }
