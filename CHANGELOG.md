@@ -2,6 +2,11 @@
 
 All notable changes to **MasterMint** are documented in this file.
 
+## [0.2.3] - 2026-12-21
+
+### Fixed
+- Added **Robinhood Chain Mainnet (`4663`, `robinhood-mainnet.g.alchemy.com`)** and **Robinhood Chain Testnet (`46630`, `robinhood-testnet.g.alchemy.com`)** HTTP + WSS endpoints to the 1-click **Alchemy** multi-chain RPC preset (total 23 chains).
+
 ## [0.2.2] - 2026-12-21
 
 ### Added

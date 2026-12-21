@@ -493,6 +493,7 @@ pub fn build_provider_rpc_profiles(
                 (8453, "Base", "base-mainnet"),
                 (42161, "Arbitrum", "arb-mainnet"),
                 (56, "BNB", "bnb-mainnet"),
+                (4663, "Robinhood", "robinhood-mainnet"),
                 (143, "Monad", "monad-mainnet"),
                 (501, "Solana", "solana-mainnet"),
                 (11155111, "Sepolia", "eth-sepolia"),
@@ -509,6 +510,7 @@ pub fn build_provider_rpc_profiles(
                 (168587773, "Blast Sepolia", "blast-sepolia"),
                 (999999999, "Zora Sepolia", "zora-sepolia"),
                 (10143, "Monad Testnet", "monad-testnet"),
+                (46630, "Robinhood Testnet", "robinhood-testnet"),
                 (502, "Solana Devnet", "solana-devnet"),
             ];
             for &(chain_id, name, sub) in nets {
@@ -6617,6 +6619,12 @@ mod tests {
         assert!(alchemy.iter().any(|p| p.chain_id == 84532
             && p.http_url == "https://base-sepolia.g.alchemy.com/v2/demo_key"
             && p.ws_url.as_deref() == Some("wss://base-sepolia.g.alchemy.com/v2/demo_key")));
+        assert!(alchemy.iter().any(|p| p.chain_id == 4663
+            && p.http_url == "https://robinhood-mainnet.g.alchemy.com/v2/demo_key"
+            && p.ws_url.as_deref() == Some("wss://robinhood-mainnet.g.alchemy.com/v2/demo_key")));
+        assert!(alchemy.iter().any(|p| p.chain_id == 46630
+            && p.http_url == "https://robinhood-testnet.g.alchemy.com/v2/demo_key"
+            && p.ws_url.as_deref() == Some("wss://robinhood-testnet.g.alchemy.com/v2/demo_key")));
 
         let helius = build_provider_rpc_profiles(RpcProviderPreset::Helius, "hkey").unwrap();
         assert_eq!(helius.len(), 2);
