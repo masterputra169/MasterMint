@@ -2,6 +2,16 @@
 
 All notable changes to **MasterMint** are documented in this file.
 
+## [0.2.1] - 2026-12-21
+
+### Added
+- **Full Named OpenSea Drop Stages (`Team`, `GTD`, `FCFS`, `Public`)**: When analyzing an OpenSea drop URL with an OpenSea API Key configured, MasterMint now parses the full `stages[]` schedule from `/api/v2/drops/{slug}` (ISO-8601 & unix timestamps, `FREE` / wei / decimal prices, wallet limits, and exact stage names) instead of collapsing all off-chain allowlists into a single generic `SeaDrop Server-Signed Stage`.
+- Clear analyzer warning when an OpenSea collection has server-signed stages and no OpenSea API Key is configured.
+
+### Fixed
+- Fixed `infer_chain_id_from_url()` mapping `"monad"` mainnet to testnet (`10143`) — now accurately separates `monad` (`143`) vs `monad-testnet` (`10143`).
+- Added missing `robinhood` (`4663`), `robinhood-testnet` (`46630`), and `optimism-sepolia` (`11155420`) mappings to `infer_chain_id_from_url()` and `blockscout_base_url_for_chain()` (plus `arbitrum-sepolia` `421614` & `scroll-sepolia` `534351`).
+
 ## [0.2.0] - 2026-12-21
 
 ### Added

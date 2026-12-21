@@ -1720,6 +1720,7 @@ impl MasterMintEngine {
                     .filter(|v| !v.trim().is_empty())
             });
 
+        let opensea_key_for_stages = opensea_key.clone();
         let opensea_resolver = OpenSeaHtmlContractResolver::new("https://opensea.io")?
             .with_api_base_url("https://api.opensea.io")?
             .with_api_key(opensea_key);
@@ -1751,12 +1752,41 @@ impl MasterMintEngine {
         .with_bytecode_fallback(ChainReadBackend::Pool(pool.clone()));
 
         let service = DetectionService::new_with_chain(contract_resolver, abi_resolver, pool);
-        let result = service
+        let mut result = service
             .analyze(DetectionRequest {
                 url: input.to_string(),
                 chain_id: effective_chain_id,
             })
             .await?;
+
+        // Enrich OpenSea collections with named off-chain drop stages (`Team`, `GTD`, `FCFS`, `Public`)
+        // from OpenSea API v2 `/api/v2/drops/{slug}` (on-chain SeaDrop only exposes 1 public + 1 signer slot).
+        if let UrlKind::OpenSeaCollection { ref slug } = result.url_kind {
+            let seadrop_addr = result
+                .mint_target
+                .as_ref()
+                .map(|t| t.contract.as_str())
+                .or(result.selected_contract.as_deref());
+            if let Some(ref key) = opensea_key_for_stages {
+                match detection::fetch_opensea_drop_stages(slug, Some(key), seadrop_addr).await {
+                    Ok(named_stages) if !named_stages.is_empty() => {
+                        result.stages = named_stages;
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        result.warnings.push(
+                            "OpenSea off-chain stages lookup failed; showing on-chain SeaDrop stages only."
+                                .to_string(),
+                        );
+                    }
+                }
+            } else if result.stages.iter().any(|s| s.requires_signature) {
+                result.warnings.push(
+                    "Named off-chain allowlist stages (e.g. Team / GTD) live on OpenSea's server — add an OpenSea API Key in RPC & Safety to load all phase names, limits, and schedules."
+                        .to_string(),
+                );
+            }
+        }
         self.emit_log(
             "INFO",
             format!(

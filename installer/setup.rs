@@ -14,7 +14,7 @@ const DESKTOP_EXE: &[u8] = include_bytes!("../dist/mastermint-app.exe");
 const CLI_EXE: &[u8] = include_bytes!("../dist/mastermint.exe");
 const UNINSTALL_PS1: &[u8] = include_bytes!("uninstall.ps1");
 
-const APP_VERSION: &str = "0.2.0";
+const APP_VERSION: &str = "0.2.1";
 
 fn main() -> ExitCode {
     match run_install() {

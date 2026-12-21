@@ -1431,7 +1431,7 @@ dependencies = [
 
 [[package]]
 name = "bridge"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "httpmock",
@@ -1462,7 +1462,7 @@ dependencies = [
 
 [[package]]
 name = "btc-ordinals"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "bitcoin",
@@ -1754,7 +1754,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1905,7 +1905,7 @@ dependencies = [
 
 [[package]]
 name = "core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "schemars 1.2.3",
@@ -2365,7 +2365,7 @@ dependencies = [
 
 [[package]]
 name = "desktop"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2389,7 +2389,7 @@ dependencies = [
 
 [[package]]
 name = "detection"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2628,7 +2628,7 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 
 [[package]]
 name = "engine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3153,7 +3153,7 @@ dependencies = [
 
 [[package]]
 name = "gas-oracle"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4860,7 +4860,7 @@ dependencies = [
 
 [[package]]
 name = "mempool"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4894,7 +4894,7 @@ dependencies = [
 
 [[package]]
 name = "mev"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "hex",
@@ -6291,7 +6291,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "radar"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "hex",
@@ -6428,7 +6428,7 @@ dependencies = [
 
 [[package]]
 name = "rarity"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -6949,7 +6949,7 @@ dependencies = [
 
 [[package]]
 name = "rpc"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7256,7 +7256,7 @@ dependencies = [
 
 [[package]]
 name = "seaport"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7676,7 +7676,7 @@ dependencies = [
 
 [[package]]
 name = "simulator"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "alloy-primitives",
  "anyhow",
@@ -7857,7 +7857,7 @@ dependencies = [
 
 [[package]]
 name = "solana-mint"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -8126,7 +8126,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "storage"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "core",
@@ -8286,7 +8286,7 @@ checksum = "c1bbb9f3c5c463a01705937a24fdabc5047929ac764b2d5b9cf681c1f5041ed5"
 
 [[package]]
 name = "telegram-bot"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "core",
@@ -8302,7 +8302,7 @@ dependencies = [
 
 [[package]]
 name = "telemetry"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "tracing",
  "tracing-subscriber 0.3.24",
@@ -8787,7 +8787,7 @@ dependencies = [
 
 [[package]]
 name = "tx-pipeline"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "alloy-dyn-abi",
  "alloy-json-abi",
@@ -9061,7 +9061,7 @@ dependencies = [
 
 [[package]]
 name = "wallet"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",

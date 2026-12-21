@@ -516,7 +516,11 @@ pub fn infer_chain_id_from_url(input: &str) -> Option<u64> {
                 "sepolia" | "eth-sepolia" => Some(11155111),
                 "base_sepolia" | "base-sepolia" | "bsep" => Some(84532),
                 "arbitrum_sepolia" | "arbitrum-sepolia" | "arb-sepolia" => Some(421614),
-                "monad" | "monad_testnet" => Some(10143),
+                "optimism_sepolia" | "optimism-sepolia" | "op-sepolia" => Some(11155420),
+                "monad" | "monad-mainnet" | "monad_mainnet" => Some(143),
+                "monad_testnet" | "monad-testnet" => Some(10143),
+                "robinhood" | "robinhood-mainnet" | "rh" => Some(4663),
+                "robinhood_testnet" | "robinhood-testnet" | "rh-testnet" => Some(46630),
                 _ => None,
             };
         }
@@ -533,9 +537,15 @@ pub fn infer_chain_id_from_url(input: &str) -> Option<u64> {
         "optimistic.etherscan.io" | "optimism.blockscout.com" => Some(10),
         "polygonscan.com" | "www.polygonscan.com" | "polygon.blockscout.com" => Some(137),
         "abscan.org" | "www.abscan.org" => Some(2741),
+        "monadscan.com" | "www.monadscan.com" => Some(143),
+        "testnet.monadexplorer.com" => Some(10143),
+        "robinhoodchain.blockscout.com" => Some(4663),
+        "explorer.testnet.chain.robinhood.com" => Some(46630),
         "sepolia.etherscan.io" | "eth-sepolia.blockscout.com" => Some(11155111),
         "sepolia.basescan.org" | "base-sepolia.blockscout.com" => Some(84532),
-        "sepolia.arbiscan.io" => Some(421614),
+        "sepolia.arbiscan.io" | "arbitrum-sepolia.blockscout.com" => Some(421614),
+        "sepolia-optimism.etherscan.io" | "optimism-sepolia.blockscout.com" => Some(11155420),
+        "sepolia.scrollscan.com" | "scroll-sepolia.blockscout.com" => Some(534351),
         _ => None,
     }
 }
@@ -563,10 +573,203 @@ pub fn blockscout_base_url_for_chain(chain_id: u64) -> Option<&'static str> {
         42161 => Some("https://arbitrum.blockscout.com/api"),
         10 => Some("https://optimism.blockscout.com/api"),
         137 => Some("https://polygon.blockscout.com/api"),
+        4663 => Some("https://robinhoodchain.blockscout.com/api"),
+        46630 => Some("https://explorer.testnet.chain.robinhood.com/api"),
         11155111 => Some("https://eth-sepolia.blockscout.com/api"),
         84532 => Some("https://base-sepolia.blockscout.com/api"),
+        421614 => Some("https://arbitrum-sepolia.blockscout.com/api"),
+        11155420 => Some("https://optimism-sepolia.blockscout.com/api"),
+        534351 => Some("https://scroll-sepolia.blockscout.com/api"),
         _ => None,
     }
+}
+
+fn parse_opensea_timestamp(val: &serde_json::Value) -> Option<u64> {
+    if let Some(n) = val.as_u64() {
+        return Some(n);
+    }
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if let Ok(n) = trimmed.parse::<u64>() {
+            return Some(n);
+        }
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+            return Some(dt.timestamp().max(0) as u64);
+        }
+    }
+    None
+}
+
+fn parse_opensea_price_wei(stage: &serde_json::Value) -> Option<String> {
+    let raw = stage
+        .get("price_wei")
+        .or_else(|| stage.get("mint_price"))
+        .or_else(|| stage.get("price").and_then(|p| p.get("value")))
+        .or_else(|| stage.get("price"))?;
+    if let Some(n) = raw.as_u64() {
+        return Some(n.to_string());
+    }
+    if let Some(s) = raw.as_str() {
+        let t = s.trim();
+        if t.is_empty() {
+            return None;
+        }
+        if t.eq_ignore_ascii_case("free") {
+            return Some("0".to_string());
+        }
+        if t.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(t.to_string());
+        }
+        if let Ok(eth) = t.parse::<f64>()
+            && eth >= 0.0
+        {
+            return Some(((eth * 1e18).round() as u128).to_string());
+        }
+    }
+    None
+}
+
+/// Parses named off-chain drop stages (e.g. `Team`, `GTD`, `FCFS`, `Public`) from an
+/// OpenSea API v2 `/api/v2/drops/{slug}` JSON payload into [`MintStage`] entries.
+pub fn parse_opensea_drop_stages(
+    json: &serde_json::Value,
+    fallback_contract: Option<&str>,
+) -> Vec<MintStage> {
+    let Some(arr) = json
+        .get("stages")
+        .or_else(|| json.get("drop").and_then(|d| d.get("stages")))
+        .or_else(|| {
+            json.get("collection")
+                .and_then(|c| c.get("drop"))
+                .and_then(|d| d.get("stages"))
+        })
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+
+    let now_ts = chrono::Utc::now().timestamp().max(0) as u64;
+    let contract = fallback_contract.unwrap_or("").to_string();
+    let mut out = Vec::with_capacity(arr.len());
+
+    for item in arr {
+        let raw_name = item
+            .get("label")
+            .or_else(|| item.get("name"))
+            .or_else(|| item.get("stage_name"))
+            .or_else(|| item.get("stage_type"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Stage");
+
+        let raw_kind = item
+            .get("stage_type")
+            .or_else(|| item.get("type"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+
+        let is_public = raw_kind.contains("public") || raw_name.eq_ignore_ascii_case("public");
+        let is_merkle = raw_kind.contains("merkle");
+        let requires_signature = !is_public
+            && (!is_merkle
+                || item
+                    .get("requires_signature")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false));
+        let stage_kind = if is_public {
+            "public"
+        } else if is_merkle {
+            "allowlist"
+        } else {
+            "signed"
+        };
+
+        let start_time = item
+            .get("start_time")
+            .or_else(|| item.get("start"))
+            .and_then(parse_opensea_timestamp);
+        let end_time = item
+            .get("end_time")
+            .or_else(|| item.get("end"))
+            .and_then(parse_opensea_timestamp);
+
+        let status = match (start_time, end_time) {
+            (Some(st), Some(et)) if now_ts >= st && now_ts < et => "ACTIVE",
+            (Some(st), _) if now_ts < st => "UPCOMING",
+            (_, Some(et)) if now_ts >= et => "ENDED",
+            (Some(_), None) => "UPCOMING",
+            _ => "CONFIGURED",
+        };
+
+        let max_per_wallet = item
+            .get("max_total_mintable_by_wallet")
+            .or_else(|| item.get("max_per_wallet"))
+            .or_else(|| item.get("limit_per_wallet"))
+            .or_else(|| item.get("wallet_limit"))
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok());
+
+        let (function_name, selector) = if is_public {
+            ("mintPublic", platforms::seadrop::mint_public_selector())
+        } else if is_merkle {
+            (
+                "mintAllowList",
+                platforms::seadrop::mint_allowlist_selector(),
+            )
+        } else {
+            ("mintSigned", platforms::seadrop::mint_signed_selector())
+        };
+
+        out.push(MintStage {
+            name: raw_name.to_string(),
+            stage_kind: stage_kind.to_string(),
+            status: status.to_string(),
+            function_name: function_name.to_string(),
+            selector,
+            contract: contract.clone(),
+            price_wei: parse_opensea_price_wei(item),
+            start_time,
+            end_time,
+            max_per_wallet,
+            requires_merkle: is_merkle,
+            requires_signature,
+            merkle_root: item
+                .get("merkle_root")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string),
+        });
+    }
+
+    out
+}
+
+/// Fetches named off-chain drop stages from OpenSea API v2 `/api/v2/drops/{slug}`.
+pub async fn fetch_opensea_drop_stages(
+    slug: &str,
+    api_key: Option<&str>,
+    fallback_contract: Option<&str>,
+) -> anyhow::Result<Vec<MintStage>> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()?;
+    let url = format!("https://api.opensea.io/api/v2/drops/{}", slug.trim());
+    let mut req = client
+        .get(&url)
+        .header(reqwest::header::USER_AGENT, OPENSEA_USER_AGENT);
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        req = req.header("x-api-key", key);
+    }
+    let json: serde_json::Value = req
+        .send()
+        .await
+        .context("failed to call OpenSea drops API for stages")?
+        .error_for_status()
+        .context("OpenSea drops API returned HTTP error for stages")?
+        .json()
+        .await?;
+    Ok(parse_opensea_drop_stages(&json, fallback_contract))
 }
 
 const EIP1967_IMPL_SLOT: &str =
@@ -4150,5 +4353,90 @@ mod tests {
         assert_eq!(target.platform, "Zora-1155");
         assert_eq!(target.function_name, "mintWithRewards");
         assert_eq!(target.arguments.len(), 5);
+    }
+
+    #[test]
+    fn infers_monad_and_robinhood_chain_ids_correctly() {
+        assert_eq!(
+            infer_chain_id_from_url(
+                "https://opensea.io/item/monad/0x1111111111111111111111111111111111111111/1"
+            ),
+            Some(143)
+        );
+        assert_eq!(
+            infer_chain_id_from_url(
+                "https://opensea.io/item/monad-testnet/0x1111111111111111111111111111111111111111/1"
+            ),
+            Some(10143)
+        );
+        assert_eq!(
+            infer_chain_id_from_url(
+                "https://opensea.io/item/robinhood/0x1111111111111111111111111111111111111111/1"
+            ),
+            Some(4663)
+        );
+        assert_eq!(
+            infer_chain_id_from_url(
+                "https://robinhoodchain.blockscout.com/address/0x1111111111111111111111111111111111111111"
+            ),
+            Some(4663)
+        );
+        assert_eq!(
+            blockscout_base_url_for_chain(4663),
+            Some("https://robinhoodchain.blockscout.com/api")
+        );
+        assert_eq!(
+            blockscout_base_url_for_chain(421614),
+            Some("https://arbitrum-sepolia.blockscout.com/api")
+        );
+    }
+
+    #[test]
+    fn parses_named_opensea_drop_stages_including_team_gtd_public() {
+        let payload = serde_json::json!({
+            "stages": [
+                {
+                    "label": "Team",
+                    "stage_type": "allowlist",
+                    "start_time": "2026-12-22T18:00:00Z",
+                    "price": { "value": "0" },
+                    "max_total_mintable_by_wallet": 266
+                },
+                {
+                    "label": "GTD",
+                    "stage_type": "allowlist",
+                    "start_time": "2026-12-22T18:30:00Z",
+                    "price": "free",
+                    "max_total_mintable_by_wallet": 1
+                },
+                {
+                    "label": "Public",
+                    "stage_type": "public",
+                    "start_time": "2026-12-22T19:30:00Z",
+                    "end_time": "2026-12-22T20:30:00Z",
+                    "price": { "value": "2000000000000000" },
+                    "max_total_mintable_by_wallet": 3
+                }
+            ]
+        });
+
+        let stages =
+            parse_opensea_drop_stages(&payload, Some("0x00005ea00ac477b1030ce78506496e8c2de24bf5"));
+        assert_eq!(stages.len(), 3);
+        assert_eq!(stages[0].name, "Team");
+        assert_eq!(stages[0].price_wei.as_deref(), Some("0"));
+        assert_eq!(stages[0].max_per_wallet, Some(266));
+        assert!(stages[0].requires_signature);
+
+        assert_eq!(stages[1].name, "GTD");
+        assert_eq!(stages[1].price_wei.as_deref(), Some("0"));
+        assert_eq!(stages[1].max_per_wallet, Some(1));
+
+        assert_eq!(stages[2].name, "Public");
+        assert_eq!(stages[2].function_name, "mintPublic");
+        assert_eq!(stages[2].price_wei.as_deref(), Some("2000000000000000"));
+        assert_eq!(stages[2].max_per_wallet, Some(3));
+        assert!(!stages[2].requires_signature);
+        assert!(stages[2].start_time.is_some() && stages[2].end_time.is_some());
     }
 }
