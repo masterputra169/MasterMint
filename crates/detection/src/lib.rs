@@ -772,6 +772,187 @@ pub async fn fetch_opensea_drop_stages(
     Ok(parse_opensea_drop_stages(&json, fallback_contract))
 }
 
+/// Per-stage eligibility item returned by OpenSea API v2 `/api/v2/drops/{slug}/eligibility`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct OpenSeaStageEligibility {
+    pub name: String,
+    pub stage_type: String,
+    pub eligible: bool,
+    pub mints_remaining: Option<u64>,
+}
+
+/// Result of checking a wallet against OpenSea Drops off-chain eligibility.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct OpenSeaWalletEligibility {
+    pub eligible: bool,
+    pub stages: Vec<OpenSeaStageEligibility>,
+    pub source: String,
+    pub note: String,
+}
+
+/// Parses OpenSea API v2 `/api/v2/drops/{slug}/eligibility` JSON into typed stage results.
+pub fn parse_opensea_drop_eligibility(json: &serde_json::Value) -> OpenSeaWalletEligibility {
+    let stage_arr = json
+        .get("stages")
+        .or_else(|| json.get("drop").and_then(|d| d.get("stages")))
+        .and_then(|v| v.as_array());
+
+    let mut stages = Vec::new();
+    let mut any_eligible = false;
+
+    if let Some(arr) = stage_arr {
+        for item in arr {
+            let name = item
+                .get("label")
+                .or_else(|| item.get("name"))
+                .or_else(|| item.get("stage_type"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Stage")
+                .to_string();
+            let stage_type = item
+                .get("stage_type")
+                .or_else(|| item.get("type"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_ascii_lowercase();
+            let eligible = item
+                .get("eligible")
+                .or_else(|| item.get("is_eligible"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mints_remaining = item
+                .get("mints_remaining")
+                .or_else(|| item.get("remaining"))
+                .and_then(|v| v.as_u64());
+            if eligible {
+                any_eligible = true;
+            }
+            stages.push(OpenSeaStageEligibility {
+                name,
+                stage_type,
+                eligible,
+                mints_remaining,
+            });
+        }
+    }
+
+    let summary_parts: Vec<String> = stages
+        .iter()
+        .filter(|s| s.eligible)
+        .map(|s| match s.mints_remaining {
+            Some(r) => format!("{} ({r} left)", s.name),
+            None => s.name.clone(),
+        })
+        .collect();
+    let note = if summary_parts.is_empty() {
+        "OpenSea API: not eligible for any listed stage".to_string()
+    } else {
+        format!("OpenSea API eligible: {}", summary_parts.join(", "))
+    };
+
+    OpenSeaWalletEligibility {
+        eligible: any_eligible,
+        stages,
+        source: "opensea-eligibility-api".to_string(),
+        note,
+    }
+}
+
+/// Checks a single wallet's off-chain OpenSea Drops eligibility (no allowlist file needed).
+/// - Uses `GET /api/v2/drops/{slug}/eligibility` when a wallet-scoped `Bearer` token is supplied.
+/// - Otherwise probes `POST /api/v2/drops/{slug}/mint` read-only (does NOT sign or broadcast)
+///   to see if the backend grants a live stage payload for `minter`.
+pub async fn fetch_opensea_drop_eligibility(
+    slug: &str,
+    minter: &str,
+    api_key: &str,
+    wallet_bearer_token: Option<&str>,
+) -> anyhow::Result<OpenSeaWalletEligibility> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()?;
+    let trimmed_slug = slug.trim();
+    let key = api_key.trim();
+
+    if let Some(bearer) = wallet_bearer_token.map(str::trim).filter(|t| !t.is_empty()) {
+        let url = format!("https://api.opensea.io/api/v2/drops/{trimmed_slug}/eligibility");
+        let resp = client
+            .get(&url)
+            .header(reqwest::header::USER_AGENT, OPENSEA_USER_AGENT)
+            .header("x-api-key", key)
+            .bearer_auth(bearer)
+            .send()
+            .await
+            .context("failed to call OpenSea drops eligibility API")?;
+        if resp.status().is_success() {
+            let json: serde_json::Value = resp.json().await?;
+            return Ok(parse_opensea_drop_eligibility(&json));
+        }
+        let status = resp.status();
+        anyhow::bail!("OpenSea eligibility endpoint returned HTTP {status}");
+    }
+
+    // Read-only probe via POST /api/v2/drops/{slug}/mint (returns unsigned tx metadata only; never signs/sends).
+    let mint_url = format!("https://api.opensea.io/api/v2/drops/{trimmed_slug}/mint");
+    let resp = client
+        .post(&mint_url)
+        .header(reqwest::header::USER_AGENT, OPENSEA_USER_AGENT)
+        .header("x-api-key", key)
+        .json(&serde_json::json!({
+            "minter": minter.trim(),
+            "quantity": 1
+        }))
+        .send()
+        .await
+        .context("failed to probe OpenSea drops mint eligibility")?;
+
+    let status = resp.status();
+    let body_text = resp.text().await.unwrap_or_default();
+    if status.is_success() {
+        let val: serde_json::Value = serde_json::from_str(&body_text).unwrap_or_default();
+        let stage_type = val
+            .get("stage_type")
+            .or_else(|| val.get("stage").and_then(|s| s.get("stage_type")))
+            .and_then(|v| v.as_str())
+            .unwrap_or("active")
+            .to_string();
+        let stage_name = val
+            .get("stage_name")
+            .or_else(|| val.get("label"))
+            .or_else(|| val.get("stage").and_then(|s| s.get("label")))
+            .and_then(|v| v.as_str())
+            .unwrap_or(&stage_type)
+            .to_string();
+        return Ok(OpenSeaWalletEligibility {
+            eligible: true,
+            stages: vec![OpenSeaStageEligibility {
+                name: stage_name.clone(),
+                stage_type,
+                eligible: true,
+                mints_remaining: None,
+            }],
+            source: "opensea-mint-probe".to_string(),
+            note: format!("OpenSea API eligible for live stage: {stage_name}"),
+        });
+    }
+
+    // Distinguish auth errors from genuine not-eligible / inactive responses.
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        anyhow::bail!(
+            "OpenSea off-chain eligibility requires a wallet-scoped Bearer token (read:eligibility) or valid API key (HTTP {status})"
+        );
+    }
+    let short_err = body_text.chars().take(180).collect::<String>();
+    Ok(OpenSeaWalletEligibility {
+        eligible: false,
+        stages: Vec::new(),
+        source: "opensea-mint-probe".to_string(),
+        note: format!("OpenSea API (HTTP {status}): {short_err}"),
+    })
+}
+
 const EIP1967_IMPL_SLOT: &str =
     "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
 const EIP1967_BEACON_SLOT: &str =
@@ -4438,5 +4619,40 @@ mod tests {
         assert_eq!(stages[2].max_per_wallet, Some(3));
         assert!(!stages[2].requires_signature);
         assert!(stages[2].start_time.is_some() && stages[2].end_time.is_some());
+    }
+
+    #[test]
+    fn parses_opensea_drop_eligibility_per_stage() {
+        let json = serde_json::json!({
+            "stages": [
+                {
+                    "label": "Team",
+                    "stage_type": "allowlist",
+                    "eligible": false,
+                    "mints_remaining": 0
+                },
+                {
+                    "label": "GTD",
+                    "stage_type": "allowlist",
+                    "eligible": true,
+                    "mints_remaining": 1
+                },
+                {
+                    "label": "Public",
+                    "stage_type": "public",
+                    "eligible": true,
+                    "mints_remaining": 3
+                }
+            ]
+        });
+
+        let res = parse_opensea_drop_eligibility(&json);
+        assert!(res.eligible);
+        assert_eq!(res.stages.len(), 3);
+        assert!(!res.stages[0].eligible);
+        assert!(res.stages[1].eligible);
+        assert_eq!(res.stages[1].mints_remaining, Some(1));
+        assert!(res.note.contains("GTD (1 left)"));
+        assert!(res.note.contains("Public (3 left)"));
     }
 }

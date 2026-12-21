@@ -2,6 +2,12 @@
 
 All notable changes to **MasterMint** are documented in this file.
 
+## [0.2.2] - 2026-12-21
+
+### Added
+- **Auto-Check OpenSea Drop Eligibility (No Allowlist File Needed)**: Added `parse_opensea_drop_eligibility()` and `fetch_opensea_drop_eligibility()` (`GET /api/v2/drops/{slug}/eligibility` when `OPENSEA_WALLET_TOKEN` is set, plus read-only `POST /api/v2/drops/{slug}/mint` stage probe with `OPENSEA_API_KEY`). Automatically wired into `check_wallet_eligibility_with_options()`.
+- **`Multicall3` Batch Balances in Eligibility Checker**: Multi-wallet eligibility checks now batch balance lookups in a single `eth_call`.
+
 ## [0.2.1] - 2026-12-21
 
 ### Added

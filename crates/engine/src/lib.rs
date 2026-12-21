@@ -2402,12 +2402,73 @@ impl MasterMintEngine {
             .unwrap_or(0);
         let default_gas_limit = target.config.gas_limit_override.unwrap_or(150_000);
 
+        // Fast path: batch-fetch all wallet balances in 1 Multicall3 eth_call on EVM chains.
+        let is_evm = self
+            .resolve_chain_by_id(target.config.chain_id)
+            .await
+            .map(|c| c.family == ChainFamily::Evm)
+            .unwrap_or(true);
+        let batched_balances = if is_evm && selected_wallets.len() > 1 {
+            try_multicall3_eth_balances(&pool, &selected_wallets).await
+        } else {
+            None
+        };
+
+        // Optional automatic OpenSea Drops off-chain eligibility lookup (no allowlist file needed).
+        let opensea_slug =
+            target
+                .source_url
+                .as_deref()
+                .and_then(|url| match detection::classify_url(url) {
+                    UrlKind::OpenSeaCollection { slug } | UrlKind::OpenSeaDrop { slug, .. } => {
+                        Some(slug)
+                    }
+                    _ => None,
+                });
+        let settings = self.load_settings().await.unwrap_or_default();
+        let opensea_key = settings
+            .opensea_api_key
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("OPENSEA_API_KEY")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+        let opensea_wallet_token = std::env::var("OPENSEA_WALLET_TOKEN")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+
         let mut entries = Vec::with_capacity(selected_wallets.len());
-        for w in selected_wallets {
-            let bal_wei = pool.get_balance(&w.address).await.unwrap_or(0);
+        for (idx, w) in selected_wallets.into_iter().enumerate() {
+            let bal_wei = match &batched_balances {
+                Some(bals) => bals.get(idx).copied().unwrap_or(0),
+                None => pool.get_balance(&w.address).await.unwrap_or(0),
+            };
             let balance_eth = format_eth(bal_wei);
 
-            let allowlist_matched = allowlist.as_ref().map(|al| al.get(&w.address).is_some());
+            let mut allowlist_matched = allowlist.as_ref().map(|al| al.get(&w.address).is_some());
+            let mut opensea_note: Option<String> = None;
+            if allowlist_matched.is_none()
+                && let (Some(slug), Some(api_key)) =
+                    (opensea_slug.as_deref(), opensea_key.as_deref())
+            {
+                match detection::fetch_opensea_drop_eligibility(
+                    slug,
+                    &w.address,
+                    api_key,
+                    opensea_wallet_token.as_deref(),
+                )
+                .await
+                {
+                    Ok(os_elig) => {
+                        allowlist_matched = Some(os_elig.eligible);
+                        opensea_note = Some(os_elig.note);
+                    }
+                    Err(err) => {
+                        opensea_note = Some(err.to_string());
+                    }
+                }
+            }
 
             let (simulation_ok, sim_reason, est_gas_limit) = if skip_simulation {
                 (None, None, default_gas_limit)
@@ -2449,7 +2510,12 @@ impl MasterMintEngine {
             let balance_sufficient = bal_wei >= required_wei;
 
             let (eligible, reason) = if allowlist_matched == Some(false) {
-                (false, "Not in uploaded whitelist / allowlist".to_string())
+                (
+                    false,
+                    opensea_note
+                        .clone()
+                        .unwrap_or_else(|| "Not in uploaded whitelist / allowlist".to_string()),
+                )
             } else if !balance_sufficient {
                 (
                     false,
@@ -2464,7 +2530,9 @@ impl MasterMintEngine {
                     sim_reason.unwrap_or_else(|| "Pre-flight simulation reverted".to_string()),
                 )
             } else if allowlist_matched == Some(true) {
-                if skip_simulation {
+                if let Some(note) = opensea_note {
+                    (true, note)
+                } else if skip_simulation {
                     (
                         true,
                         "Whitelisted + Balance OK (simulation skipped)".to_string(),
@@ -2474,6 +2542,8 @@ impl MasterMintEngine {
                 }
             } else if skip_simulation {
                 (true, "Balance OK (simulation skipped)".to_string())
+            } else if let Some(note) = opensea_note {
+                (true, format!("Balance OK + Simulation OK · {note}"))
             } else {
                 (true, "Balance OK + Simulation OK".to_string())
             };
