@@ -131,6 +131,26 @@ pub struct WalletEligibilityEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenSeaWalletCheckEntry {
+    pub address: String,
+    pub label: String,
+    pub group: String,
+    pub eligible: Option<bool>,
+    pub source: String,
+    pub summary: String,
+    pub stages: Vec<detection::OpenSeaStageEligibility>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenSeaDropWalletsReport {
+    pub slug: String,
+    pub eligible_count: usize,
+    pub total_wallets: usize,
+    pub notes: Vec<String>,
+    pub entries: Vec<OpenSeaWalletCheckEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EligibilityReport {
     pub target_id: Uuid,
     pub target_label: String,
@@ -889,6 +909,7 @@ pub struct MasterMintEngine {
     gas_cache: GasCache,
     nonce_cache: NonceCache,
     chains_cache: ChainsCache,
+    opensea_siwe_cache: Arc<RwLock<HashMap<String, detection::OpenSeaSiweSession>>>,
 }
 
 impl std::fmt::Debug for MasterMintEngine {
@@ -917,6 +938,7 @@ impl MasterMintEngine {
             gas_cache: Arc::new(RwLock::new(HashMap::new())),
             nonce_cache: Arc::new(RwLock::new(HashMap::new())),
             chains_cache: Arc::new(RwLock::new(None)),
+            opensea_siwe_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -1027,6 +1049,7 @@ impl MasterMintEngine {
 
     pub async fn lock_vault(&self) {
         *self.vault.write().await = None;
+        self.opensea_siwe_cache.write().await.clear();
         self.emit_log("INFO", "Vault locked and keys zeroized from memory");
     }
 
@@ -1185,6 +1208,232 @@ impl MasterMintEngine {
 
     pub async fn list_wallets(&self) -> anyhow::Result<Vec<StoredWalletMeta>> {
         Ok(self.storage.list_wallets().await?)
+    }
+
+    /// Delete a wallet from the encrypted vault (if unlocked & password provided or auto-saved)
+    /// and remove its metadata from SQLite + in-memory SIWE session cache.
+    pub async fn delete_wallet(
+        &self,
+        address: &str,
+        password: Option<&SecretString>,
+    ) -> anyhow::Result<bool> {
+        let addr_norm = address.trim().to_ascii_lowercase();
+        let mut removed_from_vault = false;
+        {
+            let mut guard = self.vault.write().await;
+            if let Some(vault) = guard.as_mut()
+                && vault.remove_wallet(&addr_norm).is_some()
+            {
+                removed_from_vault = true;
+                if let Some(pw) = password {
+                    vault.save_to_path(&self.vault_path, pw)?;
+                } else if let Ok(Some(saved_pw)) = wallet::load_vault_password_from_keyring() {
+                    vault.save_to_path(&self.vault_path, &saved_pw)?;
+                }
+            }
+        }
+        self.opensea_siwe_cache.write().await.remove(&addr_norm);
+        let removed_from_db = self.storage.delete_wallet_meta(&addr_norm).await?;
+        let removed = removed_from_vault || removed_from_db;
+        if removed {
+            self.emit_log("INFO", format!("Deleted wallet {addr_norm}"));
+        }
+        Ok(removed)
+    }
+
+    /// Request an instant free-tier OpenSea API key (`POST /api/v2/auth/keys`, valid 7 days)
+    /// and save it directly into app settings.
+    pub async fn request_free_opensea_api_key(&self) -> anyhow::Result<String> {
+        let api_key = detection::request_opensea_free_api_key().await?;
+        let mut settings = self.load_settings().await.unwrap_or_default();
+        settings.opensea_api_key = Some(api_key.clone());
+        self.save_settings(&settings).await?;
+        self.emit_log(
+            "INFO",
+            "Generated and saved free-tier OpenSea API key (valid 7 days)",
+        );
+        Ok(api_key)
+    }
+
+    /// Authenticate a vault wallet with OpenSea via headless SIWE (`POST /auth/siwe/nonce`
+    /// -> local EIP-191 sign -> `POST /auth/siwe/verify`), caching the session in RAM only.
+    async fn ensure_opensea_siwe_session(
+        &self,
+        wallet_address: &str,
+    ) -> anyhow::Result<detection::OpenSeaSiweSession> {
+        let addr_norm = wallet_address.trim().to_ascii_lowercase();
+        let now_secs = Utc::now().timestamp().max(0) as u64;
+        if let Some(cached) = self
+            .opensea_siwe_cache
+            .read()
+            .await
+            .get(&addr_norm)
+            .cloned()
+            && now_secs.saturating_sub(cached.obtained_at_secs) < 3_600
+        {
+            return Ok(cached);
+        }
+        let signer = self.get_signer(&addr_norm, 1).await?;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()?;
+        let nonce = detection::fetch_opensea_siwe_nonce(&client).await?;
+        let issued_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let msg = detection::build_opensea_siwe_message(&addr_norm, &nonce, &issued_at);
+        let sig = signer.sign_message(&msg)?;
+        let session =
+            detection::verify_opensea_siwe_signature(&client, &addr_norm, &nonce, &issued_at, &sig)
+                .await?;
+        self.opensea_siwe_cache
+            .write()
+            .await
+            .insert(addr_norm, session.clone());
+        Ok(session)
+    }
+
+    /// Check all vault wallets for an analyzed OpenSea drop using all 3 methods:
+    /// 1) Auto-SIWE (`GET /api/v2/drops/{slug}/eligibility`) — works for upcoming Team/GTD/FCFS/Public
+    /// 2) On-chain SeaDrop `AllowListUpdated` -> `allowListURI` (IPFS/HTTPS)
+    /// 3) Read-only `POST /api/v2/drops/{slug}/mint` stage probe
+    pub async fn check_opensea_drop_wallets(
+        &self,
+        slug_or_url: &str,
+        chain_id: u64,
+        nft_contract: Option<&str>,
+        seadrop_contract: Option<&str>,
+    ) -> anyhow::Result<OpenSeaDropWalletsReport> {
+        let slug = match detection::classify_url(slug_or_url) {
+            UrlKind::OpenSeaCollection { slug } | UrlKind::OpenSeaDrop { slug, .. } => slug,
+            _ => slug_or_url.trim().to_string(),
+        };
+        if slug.is_empty() {
+            bail!("OpenSea collection slug or URL is empty");
+        }
+        let wallets = self.list_wallets().await?;
+        if wallets.is_empty() {
+            bail!("no wallets in vault — unlock/create or import wallets first");
+        }
+        let settings = self.load_settings().await.unwrap_or_default();
+        let api_key = settings
+            .opensea_api_key
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("OPENSEA_API_KEY")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+        let env_wallet_token = std::env::var("OPENSEA_WALLET_TOKEN")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+
+        // Method 2: optional SeaDrop AllowListUpdated -> IPFS auto-fetch (once for all wallets).
+        let mut ipfs_allowlist: Option<(String, std::collections::HashSet<String>)> = None;
+        if let Some(nft_addr) = nft_contract.filter(|a| a.starts_with("0x") && a.len() == 42)
+            && let Ok(pool) = self.rpc_pool(chain_id).await
+        {
+            let sd_addr = seadrop_contract.unwrap_or("0x00005ea00ac477b1030ce78506496e8c2de24bf5");
+            if let Ok(Some((_, uri, addrs))) =
+                detection::fetch_seadrop_allowlist_uri_addresses(&pool, sd_addr, nft_addr).await
+            {
+                ipfs_allowlist = Some((uri, addrs.into_iter().collect()));
+            }
+        }
+
+        let vault_unlocked = self.is_vault_unlocked().await;
+        let mut entries = Vec::with_capacity(wallets.len());
+        let mut method_notes = Vec::new();
+        if let Some((ref uri, ref set)) = ipfs_allowlist {
+            method_notes.push(format!("IPFS AllowList ({} addrs from {uri})", set.len()));
+        }
+
+        for w in wallets {
+            let mut matched: Option<bool> = None;
+            let mut source = "none".to_string();
+            let mut summary = String::new();
+            let mut stages = Vec::new();
+
+            // Method 1 (preferred): OpenSea SIWE -> /eligibility (all phases incl. upcoming Team/GTD/FCFS)
+            if let Some(key) = api_key.as_deref() {
+                let (bearer, cookie) = if let Some(tok) = env_wallet_token.as_deref() {
+                    (Some(tok.to_string()), None)
+                } else if vault_unlocked {
+                    match self.ensure_opensea_siwe_session(&w.address).await {
+                        Ok(sess) => (sess.bearer_token, sess.cookie_header),
+                        Err(err) => {
+                            if !method_notes.iter().any(|n| n.starts_with("SIWE note:")) {
+                                method_notes.push(format!("SIWE note: {err}"));
+                            }
+                            (None, None)
+                        }
+                    }
+                } else {
+                    (None, None)
+                };
+
+                match detection::fetch_opensea_drop_eligibility_with_session(
+                    &slug,
+                    &w.address,
+                    key,
+                    bearer.as_deref(),
+                    cookie.as_deref(),
+                )
+                .await
+                {
+                    Ok(os_elig) => {
+                        matched = Some(os_elig.eligible);
+                        source = os_elig.source;
+                        summary = os_elig.note;
+                        stages = os_elig.stages;
+                    }
+                    Err(err) => {
+                        summary = err.to_string();
+                    }
+                }
+            }
+
+            // Method 2 fallback: SeaDrop AllowListUpdated -> IPFS list
+            if matched.is_none()
+                && let Some((ref uri, ref set)) = ipfs_allowlist
+            {
+                let in_list = set.contains(&w.address.to_ascii_lowercase());
+                matched = Some(in_list);
+                source = "seadrop-ipfs-allowlist".to_string();
+                summary = if in_list {
+                    format!("Matched on-chain IPFS allowlist ({uri})")
+                } else {
+                    format!("Not found in on-chain IPFS allowlist ({uri})")
+                };
+            }
+
+            if summary.is_empty() {
+                summary = if api_key.is_none() {
+                    "Add OpenSea API Key in RPC & Safety (or click Get Free Key)".to_string()
+                } else if !vault_unlocked {
+                    "Unlock Vault for automatic SIWE check of upcoming stages".to_string()
+                } else {
+                    "No off-chain or IPFS allowlist data available".to_string()
+                };
+            }
+
+            entries.push(OpenSeaWalletCheckEntry {
+                address: w.address,
+                label: w.label,
+                group: w.group_name,
+                eligible: matched,
+                source,
+                summary,
+                stages,
+            });
+        }
+
+        let eligible_count = entries.iter().filter(|e| e.eligible == Some(true)).count();
+        Ok(OpenSeaDropWalletsReport {
+            slug,
+            eligible_count,
+            total_wallets: entries.len(),
+            notes: method_notes,
+            entries,
+        })
     }
 
     pub async fn wallet_balances(&self, chain_id: u64) -> anyhow::Result<Vec<WalletBalanceReport>> {
@@ -2473,6 +2722,44 @@ impl MasterMintEngine {
             .ok()
             .filter(|v| !v.trim().is_empty());
 
+        // Method 2: optional on-chain SeaDrop AllowListUpdated -> IPFS auto-fetch when no local file given.
+        let ipfs_allowlist: Option<(String, std::collections::HashSet<String>)> =
+            if allowlist.is_none() && is_evm {
+                let sig_low = target.config.function_signature.to_ascii_lowercase();
+                let maybe_nft = if sig_low.starts_with("mintpublic")
+                    || sig_low.starts_with("mintallowlist")
+                    || sig_low.starts_with("mintsigned")
+                {
+                    target.config.args.first().and_then(|a| match a {
+                        CallArg::Address(addr) => Some(addr.as_str()),
+                        _ => None,
+                    })
+                } else {
+                    Some(target.config.contract_address.as_str())
+                };
+                if let Some(nft_addr) = maybe_nft {
+                    let sd_addr = if target
+                        .config
+                        .contract_address
+                        .eq_ignore_ascii_case(nft_addr)
+                    {
+                        "0x00005ea00ac477b1030ce78506496e8c2de24bf5"
+                    } else {
+                        target.config.contract_address.as_str()
+                    };
+                    detection::fetch_seadrop_allowlist_uri_addresses(&pool, sd_addr, nft_addr)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|(_, uri, addrs)| (uri, addrs.into_iter().collect()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+        let vault_unlocked = self.is_vault_unlocked().await;
         let mut entries = Vec::with_capacity(selected_wallets.len());
         for (idx, w) in selected_wallets.into_iter().enumerate() {
             let bal_wei = match &batched_balances {
@@ -2483,15 +2770,28 @@ impl MasterMintEngine {
 
             let mut allowlist_matched = allowlist.as_ref().map(|al| al.get(&w.address).is_some());
             let mut opensea_note: Option<String> = None;
+
+            // Method 1 (Auto-SIWE -> /eligibility) & Method 3 (read-only /mint probe)
             if allowlist_matched.is_none()
                 && let (Some(slug), Some(api_key)) =
                     (opensea_slug.as_deref(), opensea_key.as_deref())
             {
-                match detection::fetch_opensea_drop_eligibility(
+                let (bearer, cookie) = if let Some(tok) = opensea_wallet_token.as_deref() {
+                    (Some(tok.to_string()), None)
+                } else if vault_unlocked {
+                    match self.ensure_opensea_siwe_session(&w.address).await {
+                        Ok(sess) => (sess.bearer_token, sess.cookie_header),
+                        Err(_) => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
+                match detection::fetch_opensea_drop_eligibility_with_session(
                     slug,
                     &w.address,
                     api_key,
-                    opensea_wallet_token.as_deref(),
+                    bearer.as_deref(),
+                    cookie.as_deref(),
                 )
                 .await
                 {
@@ -2503,6 +2803,19 @@ impl MasterMintEngine {
                         opensea_note = Some(err.to_string());
                     }
                 }
+            }
+
+            // Method 2 fallback if neither local file nor OpenSea API gave a verdict
+            if allowlist_matched.is_none()
+                && let Some((ref uri, ref set)) = ipfs_allowlist
+            {
+                let in_list = set.contains(&w.address.to_ascii_lowercase());
+                allowlist_matched = Some(in_list);
+                opensea_note = Some(if in_list {
+                    format!("Matched on-chain IPFS allowlist ({uri})")
+                } else {
+                    format!("Not in on-chain IPFS allowlist ({uri})")
+                });
             }
 
             let (simulation_ok, sim_reason, est_gas_limit) = if skip_simulation {

@@ -96,6 +96,14 @@ impl Vault {
         self.entries.is_empty()
     }
 
+    /// Remove a wallet by address from the unlocked vault.
+    /// Its private key bytes are automatically zeroized on drop.
+    pub fn remove_wallet(&mut self, address: &str) -> Option<VaultEntryMeta> {
+        self.entries
+            .remove(&address.trim().to_ascii_lowercase())
+            .map(|entry| entry.meta)
+    }
+
     /// Add a wallet from a 32-byte private key.
     pub fn add_private_key(
         &mut self,

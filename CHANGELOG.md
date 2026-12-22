@@ -2,6 +2,22 @@
 
 All notable changes to **MasterMint** are documented in this file.
 
+## [0.2.5] - 2026-12-23
+
+### Added
+- **All 3 OpenSea Auto-Whitelist Detection Methods (No Allowlist File Needed)**:
+  1. **Headless Auto-SIWE (`read:eligibility`)**: Local EIP-191 signing from Vault (`POST /api/v2/auth/siwe/nonce` → sign → `POST /api/v2/auth/siwe/verify` → `GET /api/v2/drops/{slug}/eligibility`) with RAM-only session caching to inspect **all stages including upcoming `Team` / `GTD` / `FCFS` / `Public`**.
+  2. **On-Chain SeaDrop `AllowListUpdated` → IPFS Auto-Fetch**: Queries `eth_getLogs` for `AllowListUpdated(address,bytes32,bytes32,string[],string)`, decodes `allowListURI`, resolves `ipfs://` gateways, and matches vault wallets automatically.
+  3. **Read-Only `POST /api/v2/drops/{slug}/mint` Probe**: Seamless fallback when Vault is locked or SIWE is unavailable.
+- **1-Click "Get Free Key" Button**: Generates & saves an instant free-tier OpenSea API key (`POST /api/v2/auth/keys`, valid 7 days) directly in **RPC & Safety**.
+- **Inline Vault Wallet Eligibility Panel in Analyzer**: Auto-checks all Vault wallets when analyzing an OpenSea drop and shows **`Eligible with X/Y wallet(s)`** + per-stage status and source method (`SIWE` / `IPFS` / `Mint Probe`).
+- **Delete Wallet Feature**: Safe 2-step `Delete → Confirm / Cancel` on every Vault wallet card (auto-persists to encrypted Vault file + SQLite, including OS keyring auto-unlock sessions) + CLI `mastermint wallet delete <ADDRESS>`.
+- **Select Wallet for Mint**: Dropdown wallet picker (**single wallet** or **All Vault Wallets**) in **Simple Mode Step 1**, plus multi-wallet toggle chips (**All**, **Clear**, per-wallet `✓`) in **Tasks & Sniper** wired into `CreateTask`, `Dry-Run`, `Live Mint`, `Snipe`, and `Timer`.
+
+### Fixed
+- Fixed GUI `CreateTask`, `SimpleRunMint`, and `SimpleScheduleMint` always passing `source_url: None`, which previously prevented OpenSea eligibility checks from triggering on GUI-created tasks.
+- Fixed `SelectStageIntoTask` overwriting the selected stage's `start_time` with the earliest detected stage.
+
 ## [0.2.4] - 2026-12-22
 
 ### Added

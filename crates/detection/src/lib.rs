@@ -860,8 +860,189 @@ pub fn parse_opensea_drop_eligibility(json: &serde_json::Value) -> OpenSeaWallet
     }
 }
 
+/// Exact EIP-4361 statement required by OpenSea `/api/v2/auth/siwe/verify`.
+pub const OPENSEA_SIWE_STATEMENT: &str = "Click to sign in and accept the Platform Terms of Service (https://opensea.io/tos) and Privacy Policy (https://opensea.io/privacy).";
+
+/// Authenticated OpenSea SIWE session returned by `/api/v2/auth/siwe/verify`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct OpenSeaSiweSession {
+    pub wallet_address: String,
+    pub bearer_token: Option<String>,
+    pub cookie_header: Option<String>,
+    pub obtained_at_secs: u64,
+}
+
+/// Request an instant free-tier OpenSea API key (valid 7 days, no signup required).
+/// Endpoint: `POST https://api.opensea.io/api/v2/auth/keys`.
+pub async fn request_opensea_free_api_key() -> anyhow::Result<String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()?;
+    let resp = client
+        .post("https://api.opensea.io/api/v2/auth/keys")
+        .header(reqwest::header::USER_AGENT, OPENSEA_USER_AGENT)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .context("failed to request free OpenSea API key")?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        anyhow::bail!("OpenSea free key endpoint returned HTTP {status}: {body}");
+    }
+    let json: serde_json::Value =
+        serde_json::from_str(&body).context("invalid JSON from OpenSea /auth/keys")?;
+    json.get("api_key")
+        .or_else(|| json.get("key"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("OpenSea /auth/keys response missing api_key field"))
+}
+
+/// Format an EVM 20-byte address with EIP-55 mixed-case checksum.
+pub fn to_eip55_checksum(address: &str) -> String {
+    let clean = address
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| address.trim().strip_prefix("0X"))
+        .unwrap_or(address.trim())
+        .to_ascii_lowercase();
+    if clean.len() != 40 || !clean.chars().all(|c| c.is_ascii_hexdigit()) {
+        return address.trim().to_string();
+    }
+    let hash = Keccak256::digest(clean.as_bytes());
+    let mut out = String::with_capacity(42);
+    out.push_str("0x");
+    for (i, ch) in clean.chars().enumerate() {
+        let nibble = if i % 2 == 0 {
+            hash[i / 2] >> 4
+        } else {
+            hash[i / 2] & 0x0f
+        };
+        if ch.is_ascii_alphabetic() && nibble >= 8 {
+            out.push(ch.to_ascii_uppercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Build the exact EIP-4361 SIWE message text expected by OpenSea `/api/v2/auth/siwe/verify`.
+/// Note: OpenSea rejects messages that include optional EIP-4361 fields or omit `Ethereum`.
+pub fn build_opensea_siwe_message(address: &str, nonce: &str, issued_at_rfc3339: &str) -> String {
+    let checksum = to_eip55_checksum(address);
+    format!(
+        "opensea.io wants you to sign in with your Ethereum account:\n{checksum}\n\n{OPENSEA_SIWE_STATEMENT}\n\nURI: https://opensea.io\nVersion: 1\nChain ID: 1\nNonce: {nonce}\nIssued At: {issued_at_rfc3339}"
+    )
+}
+
+fn extract_set_cookie_pairs(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let mut pairs = Vec::new();
+    for val in headers.get_all(reqwest::header::SET_COOKIE) {
+        if let Ok(raw) = val.to_str()
+            && let Some(first_part) = raw.split(';').next()
+        {
+            let trimmed = first_part.trim();
+            if trimmed.contains('=') {
+                pairs.push(trimmed.to_string());
+            }
+        }
+    }
+    (!pairs.is_empty()).then(|| pairs.join("; "))
+}
+
+/// Step 1 of OpenSea headless SIWE: fetch a single-use nonce (`POST /api/v2/auth/siwe/nonce`).
+pub async fn fetch_opensea_siwe_nonce(client: &reqwest::Client) -> anyhow::Result<String> {
+    let resp = client
+        .post("https://api.opensea.io/api/v2/auth/siwe/nonce")
+        .header(reqwest::header::USER_AGENT, OPENSEA_USER_AGENT)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .json(&serde_json::json!({ "accountType": "Ethereum" }))
+        .send()
+        .await
+        .context("failed to call OpenSea SIWE nonce endpoint")?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        anyhow::bail!("OpenSea SIWE nonce returned HTTP {status}");
+    }
+    let json: serde_json::Value =
+        serde_json::from_str(&body).context("invalid JSON from OpenSea SIWE nonce")?;
+    json.get("nonce")
+        .or_else(|| json.get("data").and_then(|d| d.get("nonce")))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("OpenSea SIWE nonce response missing nonce field"))
+}
+
+/// Step 3 of OpenSea headless SIWE: verify signed message (`POST /api/v2/auth/siwe/verify`)
+/// and return any Bearer JWT and/or session cookies granted for this wallet.
+pub async fn verify_opensea_siwe_signature(
+    client: &reqwest::Client,
+    address: &str,
+    nonce: &str,
+    issued_at_rfc3339: &str,
+    signature_hex: &str,
+) -> anyhow::Result<OpenSeaSiweSession> {
+    let checksum = to_eip55_checksum(address);
+    let payload = serde_json::json!({
+        "message": {
+            "domain": "opensea.io",
+            "address": checksum,
+            "statement": OPENSEA_SIWE_STATEMENT,
+            "uri": "https://opensea.io",
+            "version": "1",
+            "chainId": "1",
+            "nonce": nonce,
+            "issuedAt": issued_at_rfc3339,
+            "accountType": "Ethereum"
+        },
+        "signature": signature_hex,
+        "chainArch": "EVM"
+    });
+    let resp = client
+        .post("https://api.opensea.io/api/v2/auth/siwe/verify")
+        .header(reqwest::header::USER_AGENT, OPENSEA_USER_AGENT)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .json(&payload)
+        .send()
+        .await
+        .context("failed to call OpenSea SIWE verify endpoint")?;
+    let status = resp.status();
+    let cookie_header = extract_set_cookie_pairs(resp.headers());
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let short = body.chars().take(180).collect::<String>();
+        anyhow::bail!("OpenSea SIWE verify returned HTTP {status}: {short}");
+    }
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    let bearer_token = json
+        .get("access_token")
+        .or_else(|| json.get("accessToken"))
+        .or_else(|| json.get("token"))
+        .or_else(|| json.get("jwt"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if bearer_token.is_none() && cookie_header.is_none() {
+        anyhow::bail!("OpenSea SIWE verify succeeded but returned neither token nor cookie");
+    }
+    Ok(OpenSeaSiweSession {
+        wallet_address: address.to_ascii_lowercase(),
+        bearer_token,
+        cookie_header,
+        obtained_at_secs: chrono::Utc::now().timestamp().max(0) as u64,
+    })
+}
+
 /// Checks a single wallet's off-chain OpenSea Drops eligibility (no allowlist file needed).
-/// - Uses `GET /api/v2/drops/{slug}/eligibility` when a wallet-scoped `Bearer` token is supplied.
+/// - Uses `GET /api/v2/drops/{slug}/eligibility` when a wallet-scoped `Bearer` token or SIWE cookie is supplied.
 /// - Otherwise probes `POST /api/v2/drops/{slug}/mint` read-only (does NOT sign or broadcast)
 ///   to see if the backend grants a live stage payload for `minter`.
 pub async fn fetch_opensea_drop_eligibility(
@@ -870,19 +1051,41 @@ pub async fn fetch_opensea_drop_eligibility(
     api_key: &str,
     wallet_bearer_token: Option<&str>,
 ) -> anyhow::Result<OpenSeaWalletEligibility> {
+    fetch_opensea_drop_eligibility_with_session(slug, minter, api_key, wallet_bearer_token, None)
+        .await
+}
+
+/// Same as [`fetch_opensea_drop_eligibility`], plus optional SIWE `Cookie` header support.
+pub async fn fetch_opensea_drop_eligibility_with_session(
+    slug: &str,
+    minter: &str,
+    api_key: &str,
+    wallet_bearer_token: Option<&str>,
+    cookie_header: Option<&str>,
+) -> anyhow::Result<OpenSeaWalletEligibility> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()?;
     let trimmed_slug = slug.trim();
     let key = api_key.trim();
 
-    if let Some(bearer) = wallet_bearer_token.map(str::trim).filter(|t| !t.is_empty()) {
+    let bearer = wallet_bearer_token.map(str::trim).filter(|t| !t.is_empty());
+    let cookie = cookie_header.map(str::trim).filter(|c| !c.is_empty());
+
+    if bearer.is_some() || cookie.is_some() {
         let url = format!("https://api.opensea.io/api/v2/drops/{trimmed_slug}/eligibility");
-        let resp = client
+        let mut req = client
             .get(&url)
             .header(reqwest::header::USER_AGENT, OPENSEA_USER_AGENT)
-            .header("x-api-key", key)
-            .bearer_auth(bearer)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header("x-api-key", key);
+        if let Some(tok) = bearer {
+            req = req.bearer_auth(tok);
+        }
+        if let Some(ck) = cookie {
+            req = req.header(reqwest::header::COOKIE, ck);
+        }
+        let resp = req
             .send()
             .await
             .context("failed to call OpenSea drops eligibility API")?;
@@ -951,6 +1154,176 @@ pub async fn fetch_opensea_drop_eligibility(
         source: "opensea-mint-probe".to_string(),
         note: format!("OpenSea API (HTTP {status}): {short_err}"),
     })
+}
+
+/// Keccak256 topic0 for SeaDrop's `AllowListUpdated(address,bytes32,bytes32,string[],string)`.
+pub fn seadrop_allowlist_updated_topic0() -> String {
+    let sig = "AllowListUpdated(address,bytes32,bytes32,string[],string)";
+    format!("0x{}", hex::encode(Keccak256::digest(sig.as_bytes())))
+}
+
+/// Decode `(newMerkleRoot, allowListURI)` from a SeaDrop `AllowListUpdated` event log.
+pub fn decode_allowlist_updated_log(log: &serde_json::Value) -> Option<(String, String)> {
+    let topics = log.get("topics")?.as_array()?;
+    let new_root = topics.get(3)?.as_str()?.to_ascii_lowercase();
+    let data_hex = log
+        .get("data")?
+        .as_str()?
+        .trim_start_matches("0x")
+        .trim_start_matches("0X");
+    let bytes = hex::decode(data_hex).ok()?;
+    // ABI layout of non-indexed params: `(string[] publicKeyURI, string allowListURI)`
+    // word 0 = offset to publicKeyURI, word 1 = offset to allowListURI
+    if bytes.len() < 64 {
+        return None;
+    }
+    let uri_offset = usize::try_from(u64::from_be_bytes(bytes[56..64].try_into().ok()?)).ok()?;
+    if bytes.len() < uri_offset.saturating_add(32) {
+        return None;
+    }
+    let uri_len = usize::try_from(u64::from_be_bytes(
+        bytes[uri_offset + 24..uri_offset + 32].try_into().ok()?,
+    ))
+    .ok()?;
+    let start = uri_offset + 32;
+    let end = start.saturating_add(uri_len);
+    if bytes.len() < end || uri_len == 0 {
+        return None;
+    }
+    let uri = std::str::from_utf8(&bytes[start..end])
+        .ok()?
+        .trim()
+        .to_string();
+    (!uri.is_empty()).then_some((new_root, uri))
+}
+
+/// Convert `ipfs://...` or `https://...` allowlist URIs into ordered candidate HTTP URLs.
+pub fn resolve_ipfs_urls(uri: &str) -> Vec<String> {
+    let trimmed = uri.trim();
+    if let Some(cid) = trimmed.strip_prefix("ipfs://") {
+        let path = cid.trim_start_matches("ipfs/").trim_start_matches('/');
+        vec![
+            format!("https://ipfs.io/ipfs/{path}"),
+            format!("https://cloudflare-ipfs.com/ipfs/{path}"),
+            format!("https://gateway.pinata.cloud/ipfs/{path}"),
+        ]
+    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        vec![trimmed.to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Extract lowercase `0x...` wallet addresses from arbitrary JSON/CSV/newline allowlist payloads.
+pub fn parse_allowlist_addresses_flexible(raw: &str) -> Vec<String> {
+    let mut found = std::collections::HashSet::new();
+    let trimmed = raw.trim();
+
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        fn collect(v: &serde_json::Value, out: &mut std::collections::HashSet<String>) {
+            match v {
+                serde_json::Value::String(s) => {
+                    let cand = s.trim();
+                    if is_contract_address(cand) {
+                        out.insert(cand.to_ascii_lowercase());
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    for item in arr {
+                        collect(item, out);
+                    }
+                }
+                serde_json::Value::Object(map) => {
+                    for (k, inner) in map {
+                        if is_contract_address(k.trim()) {
+                            out.insert(k.trim().to_ascii_lowercase());
+                        }
+                        if matches!(
+                            k.to_ascii_lowercase().as_str(),
+                            "address" | "wallet" | "minter" | "allowlist" | "addresses" | "items"
+                        ) || matches!(
+                            inner,
+                            serde_json::Value::Array(_) | serde_json::Value::Object(_)
+                        ) {
+                            collect(inner, out);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        collect(&val, &mut found);
+    }
+
+    if found.is_empty() {
+        for token in trimmed.split(|c: char| !c.is_ascii_hexdigit() && c != 'x' && c != 'X') {
+            if is_contract_address(token) {
+                found.insert(token.to_ascii_lowercase());
+            }
+        }
+    }
+
+    let mut sorted: Vec<String> = found.into_iter().collect();
+    sorted.sort();
+    sorted
+}
+
+/// Method 2: Auto-fetch SeaDrop `AllowListUpdated` event logs for `nft_contract` and download
+/// any public `allowListURI` (IPFS/HTTPS) without requiring the user to import a file.
+pub async fn fetch_seadrop_allowlist_uri_addresses(
+    pool: &rpc::RpcPool,
+    seadrop_contract: &str,
+    nft_contract: &str,
+) -> anyhow::Result<Option<(String, String, Vec<String>)>> {
+    let nft_clean = nft_contract
+        .trim()
+        .trim_start_matches("0x")
+        .trim_start_matches("0X")
+        .to_ascii_lowercase();
+    if nft_clean.len() != 40 {
+        return Ok(None);
+    }
+    let nft_topic = format!("0x{nft_clean:0>64}");
+    let topic0 = seadrop_allowlist_updated_topic0();
+    let latest = rpc::BlockProvider::current_block(pool).await.unwrap_or(0);
+    // Query a bounded lookback window first so free/rate-limited RPCs respond reliably.
+    let from_block = latest.saturating_sub(200_000);
+    let filter = serde_json::json!({
+        "address": seadrop_contract.trim(),
+        "fromBlock": format!("0x{from_block:x}"),
+        "toBlock": "latest",
+        "topics": [topic0, nft_topic]
+    });
+    let logs = match pool.get_logs(filter).await {
+        Ok(l) => l,
+        Err(_) => return Ok(None),
+    };
+    let Some((merkle_root, uri)) = logs.iter().rev().find_map(decode_allowlist_updated_log) else {
+        return Ok(None);
+    };
+    let urls = resolve_ipfs_urls(&uri);
+    if urls.is_empty() {
+        return Ok(None);
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()?;
+    for url in urls {
+        if let Ok(resp) = client
+            .get(&url)
+            .header(reqwest::header::USER_AGENT, OPENSEA_USER_AGENT)
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(body) = resp.text().await
+        {
+            let addrs = parse_allowlist_addresses_flexible(&body);
+            if !addrs.is_empty() {
+                return Ok(Some((merkle_root, uri, addrs)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 const EIP1967_IMPL_SLOT: &str =
@@ -4654,5 +5027,59 @@ mod tests {
         assert_eq!(res.stages[1].mints_remaining, Some(1));
         assert!(res.note.contains("GTD (1 left)"));
         assert!(res.note.contains("Public (3 left)"));
+    }
+
+    #[test]
+    fn builds_valid_eip55_and_opensea_siwe_message() {
+        let checksum = to_eip55_checksum("0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed");
+        assert_eq!(checksum, "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed");
+        let msg = build_opensea_siwe_message(
+            "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed",
+            "abc123nonce",
+            "2026-12-22T17:00:00.000Z",
+        );
+        assert!(msg.starts_with("opensea.io wants you to sign in with your Ethereum account:\n"));
+        assert!(msg.contains("0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"));
+        assert!(msg.contains("Nonce: abc123nonce"));
+        assert!(msg.contains("Issued At: 2026-12-22T17:00:00.000Z"));
+        assert!(!msg.contains("Expiration Time:"));
+    }
+
+    #[test]
+    fn decodes_seadrop_allowlist_updated_log_and_ipfs_addresses() {
+        // ABI encode (string[] publicKeyURI = [], string allowListURI = "ipfs://QmTestList")
+        let uri = b"ipfs://QmTestList";
+        let mut data = vec![0u8; 160];
+        data[31] = 0x40; // offset to publicKeyURI
+        data[63] = 0x60; // offset to allowListURI
+        // offset 0x40 (64): publicKeyURI len = 0
+        // offset 0x60 (96): allowListURI len = 17
+        data[96 + 31] = uri.len() as u8;
+        data[128..128 + uri.len()].copy_from_slice(uri);
+
+        let log = serde_json::json!({
+            "topics": [
+                seadrop_allowlist_updated_topic0(),
+                "0x0000000000000000000000002b1b4a4588c7e4d1dbc11b8e122c49938d368103",
+                "0x0000000000000000000000000000000000000000000000000000000000000000",
+                "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ],
+            "data": format!("0x{}", hex::encode(&data))
+        });
+
+        let (root, parsed_uri) = decode_allowlist_updated_log(&log).unwrap();
+        assert_eq!(
+            root,
+            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(parsed_uri, "ipfs://QmTestList");
+
+        let urls = resolve_ipfs_urls(&parsed_uri);
+        assert_eq!(urls[0], "https://ipfs.io/ipfs/QmTestList");
+
+        let json_list = r#"[{"address":"0x1111111111111111111111111111111111111111"},{"address":"0x2222222222222222222222222222222222222222"}]"#;
+        let addrs = parse_allowlist_addresses_flexible(json_list);
+        assert_eq!(addrs.len(), 2);
+        assert_eq!(addrs[0], "0x1111111111111111111111111111111111111111");
     }
 }

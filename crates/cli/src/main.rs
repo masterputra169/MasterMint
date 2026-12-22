@@ -665,6 +665,10 @@ enum ContractAction {
 #[derive(Subcommand)]
 enum WalletAction {
     List,
+    /// Delete a wallet from the encrypted vault and local database.
+    Delete {
+        address: String,
+    },
     Create {
         #[arg(long, default_value_t = 1)]
         count: u32,
@@ -1117,6 +1121,18 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                         .join("\n")
                 };
                 print_output(cli.json, &wallets, &human)?;
+            }
+            WalletAction::Delete { address } => {
+                let removed = engine.delete_wallet(&address, vault_pw.as_ref()).await?;
+                print_output(
+                    cli.json,
+                    &serde_json::json!({ "deleted": removed, "address": address }),
+                    &if removed {
+                        format!("Deleted wallet {address}")
+                    } else {
+                        format!("Wallet not found: {address}")
+                    },
+                )?;
             }
             WalletAction::Create {
                 count,

@@ -62,10 +62,10 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "MasterMint"
       VALUE "FileDescription", "MasterMint Setup Installer"
-      VALUE "FileVersion", "0.2.4"
+      VALUE "FileVersion", "0.2.5"
       VALUE "OriginalFilename", "MasterMint-Setup.exe"
       VALUE "ProductName", "MasterMint"
-      VALUE "ProductVersion", "0.2.4"
+      VALUE "ProductVersion", "0.2.5"
     END
   END
   BLOCK "VarFileInfo"

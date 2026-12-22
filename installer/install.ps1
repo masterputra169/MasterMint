@@ -6,7 +6,7 @@
 $ErrorActionPreference = "Stop"
 
 $AppName      = "MasterMint"
-$AppVersion   = "0.2.4"
+$AppVersion   = "0.2.5"
 $Publisher    = "MasterMint"
 $InstallDir   = Join-Path $env:LOCALAPPDATA "Programs\MasterMint"
 $SourceDir    = $PSScriptRoot

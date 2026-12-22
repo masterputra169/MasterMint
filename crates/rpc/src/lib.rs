@@ -359,6 +359,16 @@ impl JsonRpcProvider {
             .context("failed to build JSON-RPC HTTP client")?;
         Ok(Self { url, client })
     }
+
+    /// Execute an `eth_getLogs` query against this RPC endpoint.
+    pub async fn get_logs(
+        &self,
+        filter: serde_json::Value,
+    ) -> anyhow::Result<Vec<serde_json::Value>> {
+        let result = json_rpc_call(self, "eth_getLogs", serde_json::json!([filter])).await?;
+        let arr = result.as_array().cloned().unwrap_or_default();
+        Ok(arr)
+    }
 }
 
 #[async_trait]

@@ -22,9 +22,9 @@ use engine::solana_mint::{
 use engine::{
     ApprovalMatrixReport, BackrunReport, BackrunRequest, DownloadedUpdate, EligibilityReport,
     GasQuoteReport, MasterMintEngine, MintExecutionReport, MintExecutionRequest, NftPreview,
-    NftSweepRequest, OPENSEA_CONDUIT_ADDRESS, PortfolioPnlReport, RpcProviderPreset,
-    ScheduledMintOptions, TxStatusReport, UpdateCheckResult, WalletBalanceReport,
-    download_and_verify_github_release,
+    NftSweepRequest, OPENSEA_CONDUIT_ADDRESS, OpenSeaDropWalletsReport, PortfolioPnlReport,
+    RpcProviderPreset, ScheduledMintOptions, TxStatusReport, UpdateCheckResult,
+    WalletBalanceReport, download_and_verify_github_release,
 };
 use iced::keyboard;
 use iced::widget::{
@@ -169,6 +169,8 @@ enum Message {
     AnalyzeFinished(Result<Box<DetectionReport>, String>),
     LoadDetectionIntoTask,
     SelectStageIntoTask(usize),
+    CheckDropWallets,
+    DropWalletsLoaded(Result<Box<OpenSeaDropWalletsReport>, String>),
 
     // Tasks
     TaskLabelChanged(String),
@@ -177,6 +179,9 @@ enum Message {
     TaskValueChanged(String),
     TaskArgsChanged(String),
     TaskGroupChanged(String),
+    ToggleMintWallet(String),
+    SelectAllMintWallets,
+    ClearMintWallets,
     TaskMevSelected(String),
     TaskTriggerSelected(String),
     TaskTriggerValueChanged(String),
@@ -218,6 +223,9 @@ enum Message {
     ImportPrivateKey,
     ToggleRevealKey(String),
     PrivateKeyRevealed(String, Result<String, String>),
+    RequestDeleteWallet(String),
+    CancelDeleteWallet,
+    ConfirmDeleteWallet(String),
     CopyToClipboard(String, String),
     DisperseFromChanged(String),
     DisperseGroupChanged(String),
@@ -250,6 +258,8 @@ enum Message {
     SafetyRequireSimToggled(bool),
     SafetyAllowLiveToggled(bool),
     OpenSeaApiKeyChanged(String),
+    RequestFreeOpenSeaKey,
+    FreeOpenSeaKeyResult(Result<String, String>),
     EtherscanApiKeyChanged(String),
     ReservoirApiKeyChanged(String),
     DiscordWebhookChanged(String),
@@ -403,6 +413,7 @@ enum Message {
     GithubUpdateLoaded(Result<UpdateCheckResult, String>),
     OpenExternalUrl(String),
     SimpleNftInputChanged(String),
+    SimpleWalletSelected(String),
     SimpleQuantityChanged(String),
     SimpleStepQuantity(i32),
     SimpleAnalyze,
@@ -470,10 +481,16 @@ struct MasterMintApp {
     task_mev_mode: String,
     task_trigger_mode: String,
     task_trigger_value: String,
+    task_source_url: String,
     task_timer_lead_ms: String,
     task_timer_offset_ms: String,
+    selected_mint_wallets: HashSet<String>,
     allowlist_path_input: String,
     last_eligibility: Option<EligibilityReport>,
+    checking_drop_wallets: bool,
+    last_drop_wallets: Option<OpenSeaDropWalletsReport>,
+    confirm_delete_wallet: Option<String>,
+    requesting_free_os_key: bool,
     last_mint_report: Option<MintExecutionReport>,
 
     // Vault inputs
@@ -592,6 +609,7 @@ struct MasterMintApp {
     update_status: Option<UpdateCheckResult>,
     checking_update: bool,
     simple_nft_input: String,
+    simple_selected_wallet: String,
     simple_quantity: String,
     simple_status_msg: String,
     simple_dry_run_ok: Option<bool>,
@@ -684,10 +702,16 @@ impl MasterMintApp {
             task_mev_mode: "Public".to_string(),
             task_trigger_mode: "Manual".to_string(),
             task_trigger_value: String::new(),
+            task_source_url: String::new(),
             task_timer_lead_ms: "3000".to_string(),
             task_timer_offset_ms: "0".to_string(),
+            selected_mint_wallets: HashSet::new(),
             allowlist_path_input: String::new(),
             last_eligibility: None,
+            checking_drop_wallets: false,
+            last_drop_wallets: None,
+            confirm_delete_wallet: None,
+            requesting_free_os_key: false,
             last_mint_report: None,
             vault_password: String::new(),
             hd_count: "3".to_string(),
@@ -795,6 +819,7 @@ impl MasterMintApp {
             update_status: None,
             checking_update: false,
             simple_nft_input: String::new(),
+            simple_selected_wallet: String::new(),
             simple_quantity: "1".to_string(),
             simple_status_msg: "Start with Step 1: unlock your wallet vault.".to_string(),
             simple_dry_run_ok: None,
@@ -916,9 +941,23 @@ impl MasterMintApp {
             "No NFT analyzed yet. Paste a link or contract address in Step 2 and click Analyze."
                 .to_string()
         })?;
-        let wallet = self.wallets.first().ok_or_else(|| {
+        let chosen_wallet = if !self.simple_selected_wallet.trim().is_empty()
+            && self.simple_selected_wallet != "ALL"
+        {
+            self.wallets
+                .iter()
+                .find(|w| {
+                    w.address
+                        .eq_ignore_ascii_case(self.simple_selected_wallet.trim())
+                })
+                .or_else(|| self.wallets.first())
+        } else {
+            self.wallets.first()
+        };
+        let wallet = chosen_wallet.ok_or_else(|| {
             "No wallets in vault. Unlock or create a wallet in Step 1 first.".to_string()
         })?;
+        let use_all_wallets = self.simple_selected_wallet == "ALL";
         let qty = self
             .simple_quantity
             .trim()
@@ -1038,7 +1077,11 @@ impl MasterMintApp {
 
         let mut cfg = MintConfig::minimal(chain_id, contract, sig, total_val.to_string());
         cfg.args = args;
-        cfg.wallet_addresses = vec![wallet.address.clone()];
+        cfg.wallet_addresses = if use_all_wallets {
+            self.wallets.iter().map(|w| w.address.clone()).collect()
+        } else {
+            vec![wallet.address.clone()]
+        };
         cfg.mev_mode = MevMode::Public;
         cfg.trigger = TriggerMode::Manual;
         cfg.gas_strategy = GasStrategy::Standard;
@@ -1342,10 +1385,77 @@ impl MasterMintApp {
                     "NFT detected ({target_summary}). Continue to Step 3 for a free simulation."
                 );
                 self.last_detection = Some(report);
+                self.last_drop_wallets = None;
                 self.push_log(format!(
                     "Analyzed {} -> {target_summary}",
                     self.analyze_input
                 ));
+                if self
+                    .analyze_input
+                    .to_ascii_lowercase()
+                    .contains("opensea.io")
+                    || self
+                        .last_detection
+                        .as_ref()
+                        .is_some_and(|r| !r.stages.is_empty())
+                {
+                    Task::done(Message::CheckDropWallets)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::CheckDropWallets => {
+                let Some(engine) = self.engine.clone() else {
+                    return Task::none();
+                };
+                let Some(report) = &self.last_detection else {
+                    self.status_banner = "Analyze a drop URL or contract first.".to_string();
+                    return Task::none();
+                };
+                let source = if !report.url.trim().is_empty() {
+                    report.url.clone()
+                } else {
+                    self.analyze_input.clone()
+                };
+                let chain_id = self.current_chain_id();
+                let nft_contract = report.selected_contract.clone();
+                let seadrop_contract = report
+                    .mint_target
+                    .as_ref()
+                    .filter(|t| t.platform == "OpenSeaSeaDrop")
+                    .map(|t| t.contract.clone());
+                self.checking_drop_wallets = true;
+                Task::perform(
+                    async move {
+                        engine
+                            .check_opensea_drop_wallets(
+                                &source,
+                                chain_id,
+                                nft_contract.as_deref(),
+                                seadrop_contract.as_deref(),
+                            )
+                            .await
+                            .map(Box::new)
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::DropWalletsLoaded,
+                )
+            }
+            Message::DropWalletsLoaded(Ok(rep)) => {
+                self.checking_drop_wallets = false;
+                let rep = *rep;
+                self.status_banner = format!(
+                    "Whitelist check complete: {}/{} wallet(s) eligible for '{}'",
+                    rep.eligible_count, rep.total_wallets, rep.slug
+                );
+                self.push_log(self.status_banner.clone());
+                self.last_drop_wallets = Some(rep);
+                Task::none()
+            }
+            Message::DropWalletsLoaded(Err(err)) => {
+                self.checking_drop_wallets = false;
+                self.status_banner = format!("Whitelist check note: {err}");
+                self.push_log(format!("WARN: whitelist check: {err}"));
                 Task::none()
             }
             Message::AnalyzeFinished(Err(err)) => {
@@ -1456,6 +1566,11 @@ impl MasterMintApp {
                         self.task_trigger_mode = "Clock Timer".to_string();
                         self.task_trigger_value = format_local_datetime(start_ts);
                     }
+                    self.task_source_url = if !report.url.trim().is_empty() {
+                        report.url.clone()
+                    } else {
+                        self.analyze_input.clone()
+                    };
                     self.active_tab = NavTab::Tasks;
                     self.status_banner =
                         "Loaded analyzed drop into Tasks & Sniper — review and click Create Task"
@@ -1517,10 +1632,11 @@ impl MasterMintApp {
                         self.task_trigger_mode = "Manual".to_string();
                         self.task_trigger_value.clear();
                     }
-                    if let Some(start_ts) = Self::next_detected_start_time(report) {
-                        self.task_trigger_mode = "Clock Timer".to_string();
-                        self.task_trigger_value = format_local_datetime(start_ts);
-                    }
+                    self.task_source_url = if !report.url.trim().is_empty() {
+                        report.url.clone()
+                    } else {
+                        self.analyze_input.clone()
+                    };
                     self.active_tab = NavTab::Tasks;
                     self.status_banner =
                         format!("Loaded phase '{}' into Tasks & Sniper", stage.name);
@@ -1556,6 +1672,25 @@ impl MasterMintApp {
             }
             Message::TaskGroupChanged(v) => {
                 self.task_group = v;
+                Task::none()
+            }
+            Message::ToggleMintWallet(address) => {
+                let lc = address.to_ascii_lowercase();
+                if !self.selected_mint_wallets.remove(&lc) {
+                    self.selected_mint_wallets.insert(lc);
+                }
+                Task::none()
+            }
+            Message::SelectAllMintWallets => {
+                self.selected_mint_wallets = self
+                    .wallets
+                    .iter()
+                    .map(|w| w.address.to_ascii_lowercase())
+                    .collect();
+                Task::none()
+            }
+            Message::ClearMintWallets => {
+                self.selected_mint_wallets.clear();
                 Task::none()
             }
             Message::TaskMevSelected(v) => {
@@ -1661,6 +1796,15 @@ impl MasterMintApp {
                         local_tz_label()
                     ),
                 );
+                let selected_addrs: Vec<String> = self
+                    .wallets
+                    .iter()
+                    .filter(|w| {
+                        self.selected_mint_wallets
+                            .contains(&w.address.to_ascii_lowercase())
+                    })
+                    .map(|w| w.address.clone())
+                    .collect();
                 let join = tokio::spawn(async move {
                     engine
                         .schedule_mint_at_time(
@@ -1671,7 +1815,7 @@ impl MasterMintApp {
                                 offset_ms,
                                 dry_run: !live,
                                 wallet_group: None,
-                                wallet_addresses: Vec::new(),
+                                wallet_addresses: selected_addrs,
                                 skip_simulation: false,
                             },
                         )
@@ -1722,16 +1866,30 @@ impl MasterMintApp {
                 let value = self.task_value.clone();
                 let args_raw = self.task_args.clone();
                 let group = self.task_group.clone();
+                let explicit_wallets: Vec<String> = self
+                    .wallets
+                    .iter()
+                    .filter(|w| {
+                        self.selected_mint_wallets
+                            .contains(&w.address.to_ascii_lowercase())
+                    })
+                    .map(|w| w.address.clone())
+                    .collect();
                 let mev_str = self.task_mev_mode.clone();
                 let trig_mode = self.task_trigger_mode.clone();
                 let trig_val = self.task_trigger_value.clone();
+                let source_url = (!self.task_source_url.trim().is_empty())
+                    .then(|| self.task_source_url.trim().to_string());
                 Task::perform(
                     async move {
                         let mut cfg = MintConfig::minimal(chain_id, contract, sig, value);
                         let parsed_args: Vec<CallArg> = serde_json::from_str(&args_raw)
                             .map_err(|e| format!("Invalid Args JSON: {e}"))?;
                         cfg.args = parsed_args;
-                        if !group.trim().is_empty() {
+                        if !explicit_wallets.is_empty() {
+                            cfg.wallet_addresses = explicit_wallets;
+                            cfg.wallet_group = None;
+                        } else if !group.trim().is_empty() {
                             cfg.wallet_group = Some(group);
                         }
                         cfg.mev_mode = match mev_str.as_str() {
@@ -1758,7 +1916,7 @@ impl MasterMintApp {
                             _ => TriggerMode::Manual,
                         };
                         engine
-                            .create_target(label, None, cfg)
+                            .create_target(label, source_url, cfg)
                             .await
                             .map(Box::new)
                             .map_err(|e| e.to_string())
@@ -1889,11 +2047,20 @@ impl MasterMintApp {
                         if live { "LIVE" } else { "DRY-RUN" }
                     ),
                 );
+                let selected_addrs: Vec<String> = self
+                    .wallets
+                    .iter()
+                    .filter(|w| {
+                        self.selected_mint_wallets
+                            .contains(&w.address.to_ascii_lowercase())
+                    })
+                    .map(|w| w.address.clone())
+                    .collect();
                 let join = tokio::spawn(async move {
                     let req = MintExecutionRequest {
                         target_id: id,
                         wallet_group: None,
-                        wallet_addresses: Vec::new(),
+                        wallet_addresses: selected_addrs,
                         mev_mode_override: None,
                         max_gas_gwei_override: None,
                         dry_run: !live,
@@ -1970,6 +2137,15 @@ impl MasterMintApp {
                     return Task::none();
                 };
                 self.busy_ops += 1;
+                let selected_addrs: Vec<String> = self
+                    .wallets
+                    .iter()
+                    .filter(|w| {
+                        self.selected_mint_wallets
+                            .contains(&w.address.to_ascii_lowercase())
+                    })
+                    .map(|w| w.address.clone())
+                    .collect();
                 self.status_banner = format!(
                     "{} mint task {id}...",
                     if live { "Executing LIVE" } else { "Dry-run" }
@@ -1980,7 +2156,7 @@ impl MasterMintApp {
                             .execute_mint(MintExecutionRequest {
                                 target_id: id,
                                 wallet_group: None,
-                                wallet_addresses: vec![],
+                                wallet_addresses: selected_addrs,
                                 mev_mode_override: None,
                                 max_gas_gwei_override: None,
                                 dry_run: !live,
@@ -1998,6 +2174,15 @@ impl MasterMintApp {
                     return Task::none();
                 };
                 self.busy_ops += 1;
+                let selected_addrs: Vec<String> = self
+                    .wallets
+                    .iter()
+                    .filter(|w| {
+                        self.selected_mint_wallets
+                            .contains(&w.address.to_ascii_lowercase())
+                    })
+                    .map(|w| w.address.clone())
+                    .collect();
                 let allowlist = (!self.allowlist_path_input.trim().is_empty())
                     .then(|| self.allowlist_path_input.trim().to_string());
                 self.status_banner = format!(
@@ -2011,7 +2196,7 @@ impl MasterMintApp {
                                 MintExecutionRequest {
                                     target_id: id,
                                     wallet_group: None,
-                                    wallet_addresses: vec![],
+                                    wallet_addresses: selected_addrs,
                                     mev_mode_override: None,
                                     max_gas_gwei_override: None,
                                     dry_run: !live,
@@ -2301,6 +2486,43 @@ impl MasterMintApp {
                     }
                 }
                 Task::none()
+            }
+            Message::RequestDeleteWallet(address) => {
+                self.confirm_delete_wallet = Some(address.to_ascii_lowercase());
+                Task::none()
+            }
+            Message::CancelDeleteWallet => {
+                self.confirm_delete_wallet = None;
+                Task::none()
+            }
+            Message::ConfirmDeleteWallet(address) => {
+                let Some(engine) = self.engine.clone() else {
+                    return Task::none();
+                };
+                self.confirm_delete_wallet = None;
+                self.revealed_keys.remove(&address.to_ascii_lowercase());
+                self.selected_mint_wallets
+                    .remove(&address.to_ascii_lowercase());
+                if self.simple_selected_wallet.eq_ignore_ascii_case(&address) {
+                    self.simple_selected_wallet.clear();
+                }
+                let pw = (!self.vault_password.trim().is_empty())
+                    .then(|| SecretString::from(self.vault_password.clone()));
+                self.busy_ops += 1;
+                Task::perform(
+                    async move {
+                        let removed = engine
+                            .delete_wallet(&address, pw.as_ref())
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        if removed {
+                            Ok(format!("Deleted wallet {address}"))
+                        } else {
+                            Err(format!("Wallet not found: {address}"))
+                        }
+                    },
+                    Message::ActionFeedback,
+                )
             }
             Message::CopyToClipboard(label, value) => {
                 self.status_banner = format!("Copied {label} to clipboard");
@@ -2668,6 +2890,44 @@ impl MasterMintApp {
             }
             Message::OpenSeaApiKeyChanged(v) => {
                 self.opensea_api_key_input = v;
+                Task::none()
+            }
+            Message::RequestFreeOpenSeaKey => {
+                let Some(engine) = self.engine.clone() else {
+                    return Task::none();
+                };
+                self.requesting_free_os_key = true;
+                self.status_banner =
+                    "Requesting free-tier OpenSea API key (valid 7 days)...".to_string();
+                Task::perform(
+                    async move {
+                        engine
+                            .request_free_opensea_api_key()
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::FreeOpenSeaKeyResult,
+                )
+            }
+            Message::FreeOpenSeaKeyResult(Ok(key)) => {
+                self.requesting_free_os_key = false;
+                self.opensea_api_key_input = key.clone();
+                self.settings.opensea_api_key = Some(key);
+                self.status_banner =
+                    "Generated & saved free OpenSea API key (valid 7 days)!".to_string();
+                self.push_toast(
+                    ToastLevel::Success,
+                    "OpenSea Key Ready",
+                    "Free-tier key saved to settings. Now re-analyze or check wallets!",
+                );
+                self.push_log(self.status_banner.clone());
+                Task::none()
+            }
+            Message::FreeOpenSeaKeyResult(Err(err)) => {
+                self.requesting_free_os_key = false;
+                self.status_banner = format!("Failed to get OpenSea free key: {err}");
+                self.push_toast(ToastLevel::Error, "OpenSea Key Error", err.clone());
+                self.push_log(format!("ERROR: {err}"));
                 Task::none()
             }
             Message::EtherscanApiKeyChanged(v) => {
@@ -4809,6 +5069,17 @@ impl MasterMintApp {
                 self.simple_dry_run_ok = None;
                 Task::none()
             }
+            Message::SimpleWalletSelected(choice) => {
+                if choice.starts_with("All Vault Wallets") {
+                    self.simple_selected_wallet = "ALL".to_string();
+                } else if let Some(w) = self.wallets.iter().find(|w| {
+                    choice.contains(&short_addr(&w.address)) || choice.contains(&w.address)
+                }) {
+                    self.simple_selected_wallet = w.address.clone();
+                }
+                self.simple_dry_run_ok = None;
+                Task::none()
+            }
             Message::SimpleQuantityChanged(v) => {
                 self.simple_quantity = v;
                 self.simple_dry_run_ok = None;
@@ -4880,10 +5151,12 @@ impl MasterMintApp {
                 } else {
                     "Running free dry-run simulation (no gas spent)...".to_string()
                 };
+                let source_url = (!self.simple_nft_input.trim().is_empty())
+                    .then(|| self.simple_nft_input.trim().to_string());
                 Task::perform(
                     async move {
                         let target = engine
-                            .create_target(&label, None, cfg)
+                            .create_target(&label, source_url, cfg)
                             .await
                             .map_err(|e| e.to_string())?;
                         Ok((Box::new(target), live))
@@ -4982,10 +5255,12 @@ impl MasterMintApp {
                     format_local_datetime((trigger_ms.max(0) / 1_000) as u64),
                     local_tz_label()
                 );
+                let source_url = (!self.simple_nft_input.trim().is_empty())
+                    .then(|| self.simple_nft_input.trim().to_string());
                 Task::perform(
                     async move {
                         let target = engine
-                            .create_target(&label, None, cfg)
+                            .create_target(&label, source_url, cfg)
                             .await
                             .map_err(|e| e.to_string())?;
                         Ok((Box::new(target), trigger_ms, live))
@@ -5480,7 +5755,16 @@ impl MasterMintApp {
             ACCENT_MINT_BRIGHT
         };
 
-        let first_wallet = self.wallets.first();
+        let first_wallet = if self.simple_selected_wallet == "ALL" {
+            self.wallets.first()
+        } else if !self.simple_selected_wallet.trim().is_empty() {
+            self.wallets
+                .iter()
+                .find(|w| w.address.eq_ignore_ascii_case(&self.simple_selected_wallet))
+                .or_else(|| self.wallets.first())
+        } else {
+            self.wallets.first()
+        };
         let first_balance = first_wallet.and_then(|w| {
             self.balances
                 .iter()
@@ -5580,13 +5864,43 @@ impl MasterMintApp {
             let low_balance = first_balance
                 .map(|b| b.balance_eth.trim().parse::<f64>().unwrap_or(0.0) <= 0.0)
                 .unwrap_or(false);
+            let all_label = format!("All Vault Wallets ({})", self.wallets.len());
+            let mut wallet_choices = vec![all_label.clone()];
+            for ww in &self.wallets {
+                wallet_choices.push(format!("{} ({})", ww.label, short_addr(&ww.address)));
+            }
+            let selected_label = if self.simple_selected_wallet == "ALL" {
+                all_label
+            } else {
+                format!("{} ({})", w.label, short_addr(&w.address))
+            };
 
             let mut col = column![
                 row![
+                    lucide::wallet().size(14).color(ACCENT_MINT_BRIGHT),
+                    text("Mint Wallet:").size(13).color(TEXT_SECONDARY),
+                    pick_list(
+                        wallet_choices,
+                        Some(selected_label),
+                        Message::SimpleWalletSelected,
+                    )
+                    .width(Length::Fill),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                row![
                     column![
-                        text(format!("Active Wallet: {}", w.label))
-                            .size(14)
-                            .color(TEXT_PRIMARY),
+                        text(if self.simple_selected_wallet == "ALL" {
+                            format!(
+                                "Active: All {} Wallets (preview: {})",
+                                self.wallets.len(),
+                                w.label
+                            )
+                        } else {
+                            format!("Active Wallet: {}", w.label)
+                        })
+                        .size(14)
+                        .color(TEXT_PRIMARY),
                         text(&w.address).size(12).color(TEXT_MUTED),
                     ]
                     .spacing(2),
@@ -7292,6 +7606,114 @@ impl MasterMintApp {
                 );
             }
 
+            // Inline multi-wallet whitelist/eligibility card (SIWE + IPFS AllowList + Mint Probe)
+            {
+                let header_title = if self.checking_drop_wallets {
+                    "Vault Wallet Eligibility (Checking SIWE + IPFS + API...)".to_string()
+                } else if let Some(dw) = &self.last_drop_wallets {
+                    format!(
+                        "Vault Wallet Eligibility — Eligible with {}/{} wallet(s)",
+                        dw.eligible_count, dw.total_wallets
+                    )
+                } else {
+                    "Vault Wallet Eligibility (Auto-Detect Whitelist)".to_string()
+                };
+                let mut elig_box = column![
+                    row![
+                        lucide::user_check().size(16).color(ACCENT_MINT_BRIGHT),
+                        text(header_title).size(15).color(TEXT_PRIMARY),
+                        Space::new().width(Length::Fill),
+                        button(
+                            row![
+                                lucide::refresh_cw().size(12).color(TEXT_PRIMARY),
+                                text(if self.checking_drop_wallets {
+                                    "Checking..."
+                                } else {
+                                    "Check Vault Wallets"
+                                })
+                                .size(12),
+                            ]
+                            .spacing(5)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([6, 12])
+                        .style(secondary_button_style)
+                        .on_press(Message::CheckDropWallets),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(8);
+
+                if let Some(dw) = &self.last_drop_wallets {
+                    for note in &dw.notes {
+                        elig_box = elig_box.push(text(note).size(11).color(SEMANTIC_AMBER));
+                    }
+                    for entry in &dw.entries {
+                        let (lbl, clr) = match entry.eligible {
+                            Some(true) => ("ELIGIBLE", ACCENT_MINT_BRIGHT),
+                            Some(false) => ("NOT ELIGIBLE", SEMANTIC_RED),
+                            None => ("UNKNOWN", SEMANTIC_AMBER),
+                        };
+                        let stage_detail = if !entry.stages.is_empty() {
+                            entry
+                                .stages
+                                .iter()
+                                .map(|st| {
+                                    let mark = if st.eligible { "OK" } else { "NO" };
+                                    match st.mints_remaining {
+                                        Some(r) => format!("{}: {mark} ({r})", st.name),
+                                        None => format!("{}: {mark}", st.name),
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" · ")
+                        } else {
+                            entry.summary.clone()
+                        };
+                        elig_box = elig_box.push(
+                            container(
+                                row![
+                                    container(text(lbl).size(10).color(clr))
+                                        .padding([2, 8])
+                                        .style(status_pill_style(clr)),
+                                    text(format!(
+                                        "{} ({})",
+                                        entry.label,
+                                        short_addr(&entry.address)
+                                    ))
+                                    .size(12)
+                                    .color(TEXT_PRIMARY),
+                                    container(text(&entry.source).size(10).color(SEMANTIC_BLUE))
+                                        .padding([2, 6])
+                                        .style(status_pill_style(SEMANTIC_BLUE)),
+                                    Space::new().width(Length::Fill),
+                                    text(stage_detail).size(11).color(clr),
+                                ]
+                                .spacing(8)
+                                .align_y(Alignment::Center),
+                            )
+                            .padding([8, 12])
+                            .width(Length::Fill)
+                            .style(elevated_card_style),
+                        );
+                    }
+                } else if !self.checking_drop_wallets {
+                    elig_box = elig_box.push(
+                        text("Uses 3 automatic methods: (1) OpenSea SIWE read:eligibility for upcoming Team/GTD/FCFS stages, (2) On-chain SeaDrop AllowListUpdated IPFS fetch, (3) Read-only OpenSea mint probe.")
+                            .size(12)
+                            .color(TEXT_MUTED),
+                    );
+                }
+
+                col = col.push(
+                    container(elig_box)
+                        .padding(18)
+                        .width(Length::Fill)
+                        .style(card_style),
+                );
+            }
+
             if let Some(sec) = &report.security {
                 let sec_color = match sec.verdict.as_str() {
                     "SAFE" => ACCENT_MINT_BRIGHT,
@@ -7425,6 +7847,65 @@ impl MasterMintApp {
                 .style(input_style)
                 .padding(9)
                 .on_input(Message::TaskArgsChanged),
+                {
+                    let sel_cnt = self
+                        .wallets
+                        .iter()
+                        .filter(|w| {
+                            self.selected_mint_wallets
+                                .contains(&w.address.to_ascii_lowercase())
+                        })
+                        .count();
+                    let mut picker_row = row![
+                        lucide::wallet().size(13).color(ACCENT_MINT_BRIGHT),
+                        text(if sel_cnt == 0 {
+                            "Wallets: (use Group)".to_string()
+                        } else {
+                            format!("Wallets: {sel_cnt}/{} selected", self.wallets.len())
+                        })
+                        .size(12)
+                        .color(if sel_cnt == 0 {
+                            TEXT_SECONDARY
+                        } else {
+                            ACCENT_MINT_BRIGHT
+                        }),
+                        button(text("All").size(11))
+                            .padding([4, 8])
+                            .style(secondary_button_style)
+                            .on_press(Message::SelectAllMintWallets),
+                        button(text("Clear").size(11))
+                            .padding([4, 8])
+                            .style(secondary_button_style)
+                            .on_press(Message::ClearMintWallets),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center);
+                    for ww in &self.wallets {
+                        let is_sel = self
+                            .selected_mint_wallets
+                            .contains(&ww.address.to_ascii_lowercase());
+                        let chip_lbl = if is_sel {
+                            format!("✓ {} ({})", ww.label, short_addr(&ww.address))
+                        } else {
+                            format!("{} ({})", ww.label, short_addr(&ww.address))
+                        };
+                        picker_row = picker_row.push(
+                            button(text(chip_lbl).size(11))
+                                .padding([4, 9])
+                                .style(if is_sel {
+                                    primary_button_style
+                                } else {
+                                    secondary_button_style
+                                })
+                                .on_press(Message::ToggleMintWallet(ww.address.clone())),
+                        );
+                    }
+                    scrollable(picker_row)
+                        .direction(scrollable::Direction::Horizontal(
+                            scrollable::Scrollbar::new().width(4).scroller_width(4),
+                        ))
+                        .style(scrollable_style)
+                },
                 row![
                     pick_list(
                         vec![
@@ -9243,6 +9724,47 @@ impl MasterMintApp {
                     secondary_button_style
                 })
                 .on_press(Message::ToggleRevealKey(w.address.clone())),
+                if self
+                    .confirm_delete_wallet
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(&w.address))
+                {
+                    row![
+                        button(
+                            row![
+                                lucide::trash()
+                                    .size(12)
+                                    .color(Color::from_rgb(0.98, 0.65, 0.65)),
+                                text("Confirm").size(12),
+                            ]
+                            .spacing(4)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([6, 10])
+                        .style(danger_button_style)
+                        .on_press(Message::ConfirmDeleteWallet(w.address.clone())),
+                        button(text("Cancel").size(12))
+                            .padding([6, 8])
+                            .style(secondary_button_style)
+                            .on_press(Message::CancelDeleteWallet),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                } else {
+                    row![
+                        button(
+                            row![
+                                lucide::trash().size(13).color(TEXT_SECONDARY),
+                                text("Delete").size(12),
+                            ]
+                            .spacing(4)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([6, 10])
+                        .style(secondary_button_style)
+                        .on_press(Message::RequestDeleteWallet(w.address.clone())),
+                    ]
+                },
             ]
             .spacing(10)
             .align_y(Alignment::Center);
@@ -9633,7 +10155,26 @@ impl MasterMintApp {
                     .secure(true)
                     .style(input_style)
                     .padding(9)
-                    .on_input(Message::OpenSeaApiKeyChanged),
+                    .on_input(Message::OpenSeaApiKeyChanged)
+                    .width(Length::Fill),
+                    button(
+                        row![
+                            lucide::key_round()
+                                .size(12)
+                                .color(Color::from_rgb(0.02, 0.08, 0.06)),
+                            text(if self.requesting_free_os_key {
+                                "Requesting..."
+                            } else {
+                                "Get Free Key"
+                            })
+                            .size(12),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([8, 12])
+                    .style(primary_button_style)
+                    .on_press(Message::RequestFreeOpenSeaKey),
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),

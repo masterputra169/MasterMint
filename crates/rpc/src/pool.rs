@@ -69,6 +69,18 @@ impl RpcPool {
         self.endpoints.iter().find_map(|(c, _)| c.ws_url.clone())
     }
 
+    /// Execute `eth_getLogs` with hedged failover across endpoints in this pool.
+    pub async fn get_logs(
+        &self,
+        filter: serde_json::Value,
+    ) -> anyhow::Result<Vec<serde_json::Value>> {
+        self.try_each(|p| {
+            let filter = filter.clone();
+            async move { p.get_logs(filter).await }
+        })
+        .await
+    }
+
     /// Pre-warm DNS, TCP, and TLS connections on all RPC endpoints in parallel
     /// so subsequent broadcasts hit already-open sockets with zero handshake overhead.
     pub async fn warm_connections(&self) {
