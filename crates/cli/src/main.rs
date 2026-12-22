@@ -10,11 +10,12 @@ use engine::seaport::{ListingBuildRequest, OPENSEA_DEFAULT_FEE_BPS};
 use engine::solana_mint::{DEFAULT_SOLANA_MAINNET_RPC, SolanaKeypair, SolanaMintRequest};
 use engine::{
     BackrunRequest, MasterMintEngine, MintExecutionRequest, NftSweepRequest,
-    OPENSEA_CONDUIT_ADDRESS,
+    OPENSEA_CONDUIT_ADDRESS, ScheduledMintOptions,
 };
 use mastermint_core::{
     CallArg, ChainConfig, ChainFamily, ChainRegistry, GasStrategy, MevMode, MintConfig,
-    RpcEndpointProfile, TriggerMode, parse_wei,
+    RpcEndpointProfile, TriggerMode, format_countdown_ms, format_local_datetime, local_tz_label,
+    parse_schedule_time_local_ms, parse_wei,
 };
 use secrecy::SecretString;
 use serde::Serialize;
@@ -119,10 +120,19 @@ enum Commands {
         #[arg(long)]
         allowlist: Option<String>,
     },
-    /// Arm and snipe a target automatically when its trigger fires.
+    /// Arm and snipe a target automatically when its trigger (or --at clock timer) fires.
     Snipe {
         #[arg(long)]
         target: Uuid,
+        /// Schedule mint at a clock time on ANY platform (e.g. "2026-12-23 02:30:00", "02:30:00", "+1m", RFC3339, or unix).
+        #[arg(long)]
+        at: Option<String>,
+        /// Pre-sign lead window in milliseconds before --at fires (default 3000ms).
+        #[arg(long, default_value_t = 3000)]
+        lead_ms: u64,
+        /// Fine-tune firing offset in milliseconds relative to --at (e.g. -150 or +200).
+        #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
+        offset_ms: i64,
         #[arg(long, default_value_t = 300)]
         max_wait_secs: u64,
         #[arg(long)]
@@ -761,6 +771,7 @@ enum GasAction {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum TargetAction {
     List,
     Create {
@@ -782,6 +793,9 @@ enum TargetAction {
         trigger_block: Option<u64>,
         #[arg(long)]
         trigger_timestamp: Option<u64>,
+        /// Human-readable clock time trigger (e.g. "2026-12-23 02:30:00", "02:30:00", "+1m", RFC3339).
+        #[arg(long)]
+        trigger_at: Option<String>,
         #[arg(long, value_enum, default_value_t = CliMevMode::Public)]
         mev: CliMevMode,
     },
@@ -1376,6 +1390,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 wallet_group,
                 trigger_block,
                 trigger_timestamp,
+                trigger_at,
                 mev,
             } => {
                 let chain_id = resolve_chain_id(&engine, &chain).await?;
@@ -1386,6 +1401,12 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 cfg.mev_mode = mev.into();
                 if let Some(block) = trigger_block {
                     cfg.trigger = TriggerMode::BlockNumber { block };
+                } else if let Some(at_raw) = trigger_at {
+                    let ms = parse_schedule_time_local_ms(&at_raw)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    cfg.trigger = TriggerMode::Timestamp {
+                        unix_secs: (ms.max(0) / 1_000) as u64,
+                    };
                 } else if let Some(unix_secs) = trigger_timestamp {
                     cfg.trigger = TriggerMode::Timestamp { unix_secs };
                 }
@@ -1502,6 +1523,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Commands::Snipe {
             target,
+            at,
+            lead_ms,
+            offset_ms,
             max_wait_secs,
             wallets,
             live,
@@ -1510,20 +1534,55 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             if live && !yes {
                 bail!("Live snipe execution requires --yes confirmation flag");
             }
-            let report = engine
-                .snipe_target(
-                    MintExecutionRequest {
-                        target_id: target,
-                        wallet_group: wallets,
-                        wallet_addresses: vec![],
-                        mev_mode_override: None,
-                        max_gas_gwei_override: None,
-                        dry_run: !live,
-                        skip_simulation: false,
-                    },
-                    Duration::from_secs(max_wait_secs),
-                )
-                .await?;
+            let report = if let Some(at_raw) = at {
+                let trigger_ms =
+                    parse_schedule_time_local_ms(&at_raw).map_err(|e| anyhow::anyhow!("{e}"))?;
+                let fire_at_ms = trigger_ms.saturating_add(offset_ms);
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                let rem_ms = fire_at_ms - now_ms;
+                if !cli.json {
+                    eprintln!(
+                        "Clock Timer Armed: target={target} at {} ({}) [in {}, lead={}ms, offset={}ms, live={live}]",
+                        format_local_datetime((fire_at_ms.max(0) / 1_000) as u64),
+                        local_tz_label(),
+                        format_countdown_ms(rem_ms),
+                        lead_ms,
+                        offset_ms
+                    );
+                }
+                engine
+                    .schedule_mint_at_time(
+                        target,
+                        ScheduledMintOptions {
+                            trigger_unix_ms: trigger_ms,
+                            pre_sign_lead_ms: lead_ms,
+                            offset_ms,
+                            dry_run: !live,
+                            wallet_group: wallets,
+                            wallet_addresses: vec![],
+                            skip_simulation: false,
+                        },
+                    )
+                    .await?
+            } else {
+                engine
+                    .snipe_target(
+                        MintExecutionRequest {
+                            target_id: target,
+                            wallet_group: wallets,
+                            wallet_addresses: vec![],
+                            mev_mode_override: None,
+                            max_gas_gwei_override: None,
+                            dry_run: !live,
+                            skip_simulation: false,
+                        },
+                        Duration::from_secs(max_wait_secs),
+                    )
+                    .await?
+            };
             let human = format!(
                 "Snipe completed (dry_run={}): {} wallet outcome(s)",
                 report.dry_run,

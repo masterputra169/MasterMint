@@ -1,4 +1,4 @@
-# Builds dist\MasterMint-Setup.exe (100% pure-Rust self-contained Windows Installer)
+﻿# Builds dist\MasterMint-Setup.exe (100% pure-Rust self-contained Windows Installer)
 # Prerequisites: cargo build --release --bin mastermint-app --bin mastermint
 $ErrorActionPreference = "Stop"
 
@@ -62,10 +62,10 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "MasterMint"
       VALUE "FileDescription", "MasterMint Setup Installer"
-      VALUE "FileVersion", "0.2.3"
+      VALUE "FileVersion", "0.2.4"
       VALUE "OriginalFilename", "MasterMint-Setup.exe"
       VALUE "ProductName", "MasterMint"
-      VALUE "ProductVersion", "0.2.3"
+      VALUE "ProductVersion", "0.2.4"
     END
   END
   BLOCK "VarFileInfo"

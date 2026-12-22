@@ -23,7 +23,8 @@ use engine::{
     ApprovalMatrixReport, BackrunReport, BackrunRequest, DownloadedUpdate, EligibilityReport,
     GasQuoteReport, MasterMintEngine, MintExecutionReport, MintExecutionRequest, NftPreview,
     NftSweepRequest, OPENSEA_CONDUIT_ADDRESS, PortfolioPnlReport, RpcProviderPreset,
-    TxStatusReport, UpdateCheckResult, WalletBalanceReport, download_and_verify_github_release,
+    ScheduledMintOptions, TxStatusReport, UpdateCheckResult, WalletBalanceReport,
+    download_and_verify_github_release,
 };
 use iced::keyboard;
 use iced::widget::{
@@ -36,7 +37,8 @@ use iced_fonts::lucide;
 use iced_toaster::{ToastId, ToastLevel, Toaster, toast, toaster};
 use mastermint_core::{
     CallArg, ChainConfig, ChainFamily, ChainRegistry, GasStrategy, MevMode, MintConfig, MintTarget,
-    RpcEndpointProfile, TargetStatus, TriggerMode, TxRecord, TxStatus, format_eth, parse_wei,
+    RpcEndpointProfile, TargetStatus, TriggerMode, TxRecord, TxStatus, format_countdown_ms,
+    format_eth, format_local_datetime, local_tz_label, parse_schedule_time_local_ms, parse_wei,
 };
 use rpc::EndpointHealth;
 use secrecy::{ExposeSecret, SecretString};
@@ -178,6 +180,11 @@ enum Message {
     TaskMevSelected(String),
     TaskTriggerSelected(String),
     TaskTriggerValueChanged(String),
+    TaskTriggerPreset(String),
+    TaskTimerLeadChanged(String),
+    TaskTimerOffsetChanged(String),
+    ScheduleTask { id: Uuid, live: bool },
+    CancelScheduledTask(Uuid),
     AllowlistPathChanged(String),
     CreateTask,
     TaskCreated(Result<Box<MintTarget>, String>),
@@ -401,6 +408,11 @@ enum Message {
     SimpleAnalyze,
     SimpleRunMint { live: bool },
     SimpleTargetReady(Result<(Box<MintTarget>, bool), String>),
+    SimpleTimerToggled(bool),
+    SimpleTimerInputChanged(String),
+    SimpleUseStageTime,
+    SimpleScheduleMint { live: bool },
+    SimpleTimerTargetReady(Result<(Box<MintTarget>, i64, bool), String>),
     DismissToast(ToastId),
     HoverToast(ToastId, bool),
     Tick,
@@ -458,6 +470,8 @@ struct MasterMintApp {
     task_mev_mode: String,
     task_trigger_mode: String,
     task_trigger_value: String,
+    task_timer_lead_ms: String,
+    task_timer_offset_ms: String,
     allowlist_path_input: String,
     last_eligibility: Option<EligibilityReport>,
     last_mint_report: Option<MintExecutionReport>,
@@ -569,6 +583,7 @@ struct MasterMintApp {
     last_approvals: Option<ApprovalMatrixReport>,
     tg_bot_shutdown: Option<tokio::sync::watch::Sender<bool>>,
     snipe_aborts: std::collections::HashMap<Uuid, tokio::task::AbortHandle>,
+    active_snipes: HashMap<Uuid, (i64, bool)>,
 
     // Simple / Pro Mode, Beginner Guide & GitHub Updater
     simple_mode: bool,
@@ -581,6 +596,8 @@ struct MasterMintApp {
     simple_status_msg: String,
     simple_dry_run_ok: Option<bool>,
     simple_last_tx_summary: Option<String>,
+    simple_timer_enabled: bool,
+    simple_timer_input: String,
 
     // Real-time tx sync & NFT Preview
     polling_txs: HashSet<String>,
@@ -667,6 +684,8 @@ impl MasterMintApp {
             task_mev_mode: "Public".to_string(),
             task_trigger_mode: "Manual".to_string(),
             task_trigger_value: String::new(),
+            task_timer_lead_ms: "3000".to_string(),
+            task_timer_offset_ms: "0".to_string(),
             allowlist_path_input: String::new(),
             last_eligibility: None,
             last_mint_report: None,
@@ -768,6 +787,7 @@ impl MasterMintApp {
             last_approvals: None,
             tg_bot_shutdown: None,
             snipe_aborts: std::collections::HashMap::new(),
+            active_snipes: HashMap::new(),
 
             simple_mode: true,
             show_guide: false,
@@ -779,6 +799,8 @@ impl MasterMintApp {
             simple_status_msg: "Start with Step 1: unlock your wallet vault.".to_string(),
             simple_dry_run_ok: None,
             simple_last_tx_summary: None,
+            simple_timer_enabled: false,
+            simple_timer_input: String::new(),
 
             polling_txs: HashSet::new(),
             active_nft_preview: None,
@@ -876,6 +898,17 @@ impl MasterMintApp {
         self.chains
             .iter()
             .find(|c| c.slug == self.selected_chain_slug)
+    }
+
+    fn next_detected_start_time(report: &DetectionReport) -> Option<u64> {
+        let now = Utc::now().timestamp().max(0) as u64;
+        report
+            .stages
+            .iter()
+            .filter_map(|s| s.start_time)
+            .chain(report.sale_state.as_ref().and_then(|s| s.start_time))
+            .filter(|&ts| ts > now)
+            .min()
     }
 
     fn build_simple_mint_config(&self) -> Result<(String, MintConfig), String> {
@@ -1301,6 +1334,10 @@ impl MasterMintApp {
                 );
                 self.analyze_output = pretty;
                 self.simple_dry_run_ok = None;
+                if let Some(next_ts) = Self::next_detected_start_time(&report) {
+                    self.simple_timer_input = format_local_datetime(next_ts);
+                    self.simple_timer_enabled = true;
+                }
                 self.simple_status_msg = format!(
                     "NFT detected ({target_summary}). Continue to Step 3 for a free simulation."
                 );
@@ -1415,6 +1452,10 @@ impl MasterMintApp {
                                 serde_json::to_string(&args).unwrap_or_else(|_| "[]".to_string());
                         }
                     }
+                    if let Some(start_ts) = Self::next_detected_start_time(report) {
+                        self.task_trigger_mode = "Clock Timer".to_string();
+                        self.task_trigger_value = format_local_datetime(start_ts);
+                    }
                     self.active_tab = NavTab::Tasks;
                     self.status_banner =
                         "Loaded analyzed drop into Tasks & Sniper — review and click Create Task"
@@ -1470,11 +1511,15 @@ impl MasterMintApp {
                     if let Some(start_ts) = stage.start_time
                         && start_ts > Utc::now().timestamp() as u64
                     {
-                        self.task_trigger_mode = "Unix Timestamp".to_string();
-                        self.task_trigger_value = start_ts.to_string();
+                        self.task_trigger_mode = "Clock Timer".to_string();
+                        self.task_trigger_value = format_local_datetime(start_ts);
                     } else {
                         self.task_trigger_mode = "Manual".to_string();
                         self.task_trigger_value.clear();
+                    }
+                    if let Some(start_ts) = Self::next_detected_start_time(report) {
+                        self.task_trigger_mode = "Clock Timer".to_string();
+                        self.task_trigger_value = format_local_datetime(start_ts);
                     }
                     self.active_tab = NavTab::Tasks;
                     self.status_banner =
@@ -1525,6 +1570,143 @@ impl MasterMintApp {
                 self.task_trigger_value = v;
                 Task::none()
             }
+            Message::TaskTriggerPreset(preset) => {
+                self.task_trigger_mode = "Clock Timer".to_string();
+                if preset == "stage" {
+                    if let Some(ts) = self
+                        .last_detection
+                        .as_ref()
+                        .and_then(Self::next_detected_start_time)
+                    {
+                        self.task_trigger_value = format_local_datetime(ts);
+                    } else {
+                        self.status_banner =
+                            "No upcoming stage start time detected — type a clock time manually."
+                                .to_string();
+                    }
+                } else {
+                    match parse_schedule_time_local_ms(&preset) {
+                        Ok(ms) => {
+                            self.task_trigger_value =
+                                format_local_datetime((ms.max(0) / 1_000) as u64);
+                        }
+                        Err(e) => {
+                            self.status_banner = format!("Invalid timer preset: {e}");
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::TaskTimerLeadChanged(v) => {
+                self.task_timer_lead_ms = v;
+                Task::none()
+            }
+            Message::TaskTimerOffsetChanged(v) => {
+                self.task_timer_offset_ms = v;
+                Task::none()
+            }
+            Message::ScheduleTask { id, live } => {
+                let Some(engine) = self.engine.clone() else {
+                    return Task::none();
+                };
+                if live && !self.settings.safety.allow_live_execution {
+                    self.status_banner =
+                        "Safety policy blocks live scheduled mint — enable 'Allow LIVE' in RPC & Safety."
+                            .to_string();
+                    self.push_toast(
+                        ToastLevel::Warning,
+                        "Dry-Run Safe Active",
+                        "Enable 'Allow LIVE broadcast' in RPC & Safety before arming a live timer.",
+                    );
+                    return Task::none();
+                }
+                let trigger_ms = if let Some(target) = self.targets.iter().find(|t| t.id == id)
+                    && let TriggerMode::Timestamp { unix_secs } = target.config.trigger
+                {
+                    (unix_secs as i64).saturating_mul(1_000)
+                } else {
+                    match parse_schedule_time_local_ms(&self.task_trigger_value) {
+                        Ok(ms) => ms,
+                        Err(err) => {
+                            self.status_banner = format!("Invalid timer time: {err}");
+                            self.push_toast(ToastLevel::Warning, "Invalid Timer", err.to_string());
+                            return Task::none();
+                        }
+                    }
+                };
+                let lead_ms = self
+                    .task_timer_lead_ms
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(3_000);
+                let offset_ms = self.task_timer_offset_ms.trim().parse::<i64>().unwrap_or(0);
+                let fire_at_ms = trigger_ms.saturating_add(offset_ms);
+                if let Some(prev) = self.snipe_aborts.remove(&id) {
+                    prev.abort();
+                }
+                self.active_snipes.insert(id, (fire_at_ms, live));
+                self.busy_ops += 1;
+                let when_str = format_local_datetime((fire_at_ms.max(0) / 1_000) as u64);
+                let mode_str = if live { "LIVE" } else { "DRY-RUN" };
+                self.status_banner = format!(
+                    "Timer armed ({mode_str}) at {when_str} {} (lead {lead_ms}ms, offset {offset_ms}ms)",
+                    local_tz_label()
+                );
+                self.push_log(self.status_banner.clone());
+                self.push_toast(
+                    ToastLevel::Info,
+                    "Clock Timer Armed",
+                    format!(
+                        "Will auto-fire at {when_str} {} ({mode_str})",
+                        local_tz_label()
+                    ),
+                );
+                let join = tokio::spawn(async move {
+                    engine
+                        .schedule_mint_at_time(
+                            id,
+                            ScheduledMintOptions {
+                                trigger_unix_ms: trigger_ms,
+                                pre_sign_lead_ms: lead_ms,
+                                offset_ms,
+                                dry_run: !live,
+                                wallet_group: None,
+                                wallet_addresses: Vec::new(),
+                                skip_simulation: false,
+                            },
+                        )
+                        .await
+                        .map(Box::new)
+                        .map_err(|e| e.to_string())
+                });
+                self.snipe_aborts.insert(id, join.abort_handle());
+                Task::perform(
+                    async move {
+                        match join.await {
+                            Ok(res) => res,
+                            Err(err) if err.is_cancelled() => {
+                                Err("Scheduled clock timer cancelled".to_string())
+                            }
+                            Err(err) => Err(format!("Scheduled mint failed: {err}")),
+                        }
+                    },
+                    Message::MintCompleted,
+                )
+            }
+            Message::CancelScheduledTask(id) => {
+                if let Some(handle) = self.snipe_aborts.remove(&id) {
+                    handle.abort();
+                }
+                self.active_snipes.remove(&id);
+                self.status_banner = format!("Cancelled scheduled timer for task {id}");
+                self.push_log(self.status_banner.clone());
+                self.push_toast(
+                    ToastLevel::Info,
+                    "Timer Cancelled",
+                    self.status_banner.clone(),
+                );
+                Task::none()
+            }
             Message::AllowlistPathChanged(v) => {
                 self.allowlist_path_input = v;
                 Task::none()
@@ -1566,12 +1748,12 @@ impl MasterMintApp {
                                     .map_err(|_| "Invalid trigger block number".to_string())?;
                                 TriggerMode::BlockNumber { block: blk }
                             }
-                            "Unix Timestamp" => {
-                                let ts = trig_val
-                                    .trim()
-                                    .parse::<u64>()
-                                    .map_err(|_| "Invalid trigger unix timestamp".to_string())?;
-                                TriggerMode::Timestamp { unix_secs: ts }
+                            "Clock Timer" | "Unix Timestamp" => {
+                                let ms = parse_schedule_time_local_ms(&trig_val)
+                                    .map_err(|e| format!("Invalid clock timer: {e}"))?;
+                                TriggerMode::Timestamp {
+                                    unix_secs: (ms.max(0) / 1_000) as u64,
+                                }
                             }
                             _ => TriggerMode::Manual,
                         };
@@ -1617,6 +1799,7 @@ impl MasterMintApp {
                 if let Some(handle) = self.snipe_aborts.remove(&id) {
                     handle.abort();
                 }
+                self.active_snipes.remove(&id);
                 let Some(engine) = self.engine.clone() else {
                     return Task::none();
                 };
@@ -1636,6 +1819,7 @@ impl MasterMintApp {
                 if let Some(handle) = self.snipe_aborts.remove(&id) {
                     handle.abort();
                 }
+                self.active_snipes.remove(&id);
                 let Some(engine) = self.engine.clone() else {
                     return Task::none();
                 };
@@ -1681,6 +1865,12 @@ impl MasterMintApp {
                 };
                 if let Some(prev) = self.snipe_aborts.remove(&id) {
                     prev.abort();
+                }
+                if let Some(target) = self.targets.iter().find(|t| t.id == id)
+                    && let TriggerMode::Timestamp { unix_secs } = target.config.trigger
+                {
+                    self.active_snipes
+                        .insert(id, ((unix_secs as i64).saturating_mul(1_000), live));
                 }
                 self.busy_ops += 1;
                 self.status_banner = format!(
@@ -1839,6 +2029,8 @@ impl MasterMintApp {
             Message::MintCompleted(Ok(report)) => {
                 self.busy_ops = self.busy_ops.saturating_sub(1);
                 let report = *report;
+                self.active_snipes.remove(&report.target_id);
+                self.snipe_aborts.remove(&report.target_id);
                 let ok_cnt = report.outcomes.iter().filter(|o| o.error.is_none()).count();
                 let fail_cnt = report.outcomes.len().saturating_sub(ok_cnt);
                 let mode = if report.dry_run { "Dry-Run" } else { "LIVE" };
@@ -1903,6 +2095,8 @@ impl MasterMintApp {
             }
             Message::MintCompleted(Err(err)) => {
                 self.busy_ops = self.busy_ops.saturating_sub(1);
+                self.active_snipes
+                    .retain(|id, _| self.snipe_aborts.get(id).is_some_and(|h| !h.is_finished()));
                 let human = humanize_revert_reason(&err);
                 self.status_banner = format!("Mint failed: {human}");
                 self.push_toast(ToastLevel::Error, "Mint Failed", human.clone());
@@ -4507,6 +4701,7 @@ impl MasterMintApp {
                 for (_, handle) in self.snipe_aborts.drain() {
                     handle.abort();
                 }
+                self.active_snipes.clear();
                 let Some(engine) = self.engine.clone() else {
                     return Task::none();
                 };
@@ -4706,6 +4901,153 @@ impl MasterMintApp {
                 self.busy_ops = self.busy_ops.saturating_sub(1);
                 self.simple_status_msg = format!("Failed to prepare mint task: {err}");
                 self.push_toast(ToastLevel::Error, "Mint Setup Failed", err);
+                Task::none()
+            }
+            Message::SimpleTimerToggled(enabled) => {
+                self.simple_timer_enabled = enabled;
+                if enabled
+                    && self.simple_timer_input.trim().is_empty()
+                    && let Some(ts) = self
+                        .last_detection
+                        .as_ref()
+                        .and_then(Self::next_detected_start_time)
+                {
+                    self.simple_timer_input = format_local_datetime(ts);
+                }
+                Task::none()
+            }
+            Message::SimpleTimerInputChanged(v) => {
+                self.simple_timer_input = v;
+                Task::none()
+            }
+            Message::SimpleUseStageTime => {
+                if let Some(ts) = self
+                    .last_detection
+                    .as_ref()
+                    .and_then(Self::next_detected_start_time)
+                {
+                    self.simple_timer_input = format_local_datetime(ts);
+                    self.simple_timer_enabled = true;
+                } else {
+                    self.simple_status_msg =
+                        "No upcoming mint start time detected yet — enter clock time manually (e.g. 02:30:00 or +1m)."
+                            .to_string();
+                }
+                Task::none()
+            }
+            Message::SimpleScheduleMint { live } => {
+                let Some(engine) = self.engine.clone() else {
+                    return Task::none();
+                };
+                if !self.vault_unlocked {
+                    self.simple_status_msg =
+                        "Vault is locked. Unlock your wallet in Step 1 first.".to_string();
+                    self.push_toast(ToastLevel::Warning, "Vault Locked", "Unlock Step 1 first.");
+                    return Task::none();
+                }
+                if live && !self.settings.safety.allow_live_execution {
+                    self.simple_status_msg =
+                        "Live mode is disabled. Enable 'Allow LIVE' in Pro Mode → RPC & Safety first."
+                            .to_string();
+                    self.push_toast(
+                        ToastLevel::Warning,
+                        "Dry-Run Safe Active",
+                        "Enable 'Allow LIVE broadcast' before scheduling a live mint.",
+                    );
+                    return Task::none();
+                }
+                let trigger_ms = match parse_schedule_time_local_ms(&self.simple_timer_input) {
+                    Ok(ms) => ms,
+                    Err(e) => {
+                        self.simple_status_msg = format!("Invalid clock timer: {e}");
+                        self.push_toast(ToastLevel::Warning, "Invalid Timer", e.to_string());
+                        return Task::none();
+                    }
+                };
+                let (label, mut cfg) = match self.build_simple_mint_config() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.simple_status_msg = e.clone();
+                        self.push_toast(ToastLevel::Warning, "Not Ready to Schedule", e);
+                        return Task::none();
+                    }
+                };
+                cfg.trigger = TriggerMode::Timestamp {
+                    unix_secs: (trigger_ms.max(0) / 1_000) as u64,
+                };
+                self.busy_ops += 1;
+                self.simple_status_msg = format!(
+                    "Scheduling {} mint at {} {}...",
+                    if live { "LIVE" } else { "DRY-RUN" },
+                    format_local_datetime((trigger_ms.max(0) / 1_000) as u64),
+                    local_tz_label()
+                );
+                Task::perform(
+                    async move {
+                        let target = engine
+                            .create_target(&label, None, cfg)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok((Box::new(target), trigger_ms, live))
+                    },
+                    Message::SimpleTimerTargetReady,
+                )
+            }
+            Message::SimpleTimerTargetReady(Ok((target, trigger_ms, live))) => {
+                let Some(engine) = self.engine.clone() else {
+                    self.busy_ops = self.busy_ops.saturating_sub(1);
+                    return Task::none();
+                };
+                let id = target.id;
+                let when_str = format_local_datetime((trigger_ms.max(0) / 1_000) as u64);
+                let mode_str = if live { "LIVE" } else { "DRY-RUN" };
+                self.targets.insert(0, *target);
+                self.active_snipes.insert(id, (trigger_ms, live));
+                self.simple_status_msg = format!(
+                    "Clock timer armed ({mode_str}) for {when_str} {} — keep app open until mint fires.",
+                    local_tz_label()
+                );
+                self.push_toast(
+                    ToastLevel::Success,
+                    "Mint Timer Armed",
+                    format!("Auto-fires at {when_str} {} ({mode_str})", local_tz_label()),
+                );
+                let join = tokio::spawn(async move {
+                    engine
+                        .schedule_mint_at_time(
+                            id,
+                            ScheduledMintOptions {
+                                trigger_unix_ms: trigger_ms,
+                                pre_sign_lead_ms: 3_000,
+                                offset_ms: 0,
+                                dry_run: !live,
+                                wallet_group: None,
+                                wallet_addresses: Vec::new(),
+                                skip_simulation: false,
+                            },
+                        )
+                        .await
+                        .map(Box::new)
+                        .map_err(|e| e.to_string())
+                });
+                self.snipe_aborts.insert(id, join.abort_handle());
+                Task::perform(
+                    async move {
+                        match join.await {
+                            Ok(res) => res,
+                            Err(err) if err.is_cancelled() => {
+                                Err("Scheduled clock timer cancelled".to_string())
+                            }
+                            Err(err) => Err(format!("Scheduled mint failed: {err}")),
+                        }
+                    },
+                    Message::MintCompleted,
+                )
+            }
+            Message::SimpleTimerTargetReady(Err(err)) => {
+                self.busy_ops = self.busy_ops.saturating_sub(1);
+                self.simple_status_msg = format!("Failed to schedule timer: {err}");
+                self.push_toast(ToastLevel::Error, "Timer Setup Failed", err);
                 Task::none()
             }
 
@@ -5634,6 +5976,159 @@ impl MasterMintApp {
             .align_y(Alignment::Center),
         ]
         .spacing(12);
+
+        // Optional universal clock-time auto-mint card in Simple Mode Step 4
+        let active_simple_timer = self
+            .active_snipes
+            .iter()
+            .next()
+            .map(|(id, (fire_ms, is_live))| (*id, *fire_ms, *is_live));
+        let now_ms = Utc::now().timestamp_millis();
+        let parsed_preview = parse_schedule_time_local_ms(&self.simple_timer_input).ok();
+        let countdown_badge: (String, Color) =
+            if let Some((_, fire_ms, is_live)) = active_simple_timer {
+                let rem = fire_ms - now_ms;
+                let label = if is_live { "ARMED LIVE" } else { "ARMED DRY" };
+                (
+                    format!("{label} · {}", format_countdown_ms(rem)),
+                    if is_live {
+                        SEMANTIC_RED
+                    } else {
+                        ACCENT_MINT_BRIGHT
+                    },
+                )
+            } else if let Some(ms) = parsed_preview {
+                let rem = ms - now_ms;
+                if rem > 0 {
+                    (
+                        format!("Starts in {}", format_countdown_ms(rem)),
+                        SEMANTIC_AMBER,
+                    )
+                } else {
+                    ("Time passed — fires now".to_string(), TEXT_MUTED)
+                }
+            } else {
+                (local_tz_label(), TEXT_MUTED)
+            };
+
+        let mut timer_box = column![
+            row![
+                lucide::timer().size(15).color(ACCENT_MINT_BRIGHT),
+                text("Schedule by Clock Time (All Platforms)")
+                    .size(13)
+                    .color(TEXT_PRIMARY),
+                Space::new().width(Length::Fill),
+                container(text(countdown_badge.0).size(11).color(countdown_badge.1))
+                    .padding([3, 8])
+                    .style(status_pill_style(countdown_badge.1)),
+                toggler(self.simple_timer_enabled)
+                    .label("Use Timer")
+                    .style(mint_toggler_style(false))
+                    .on_toggle(Message::SimpleTimerToggled),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(10);
+
+        if self.simple_timer_enabled || active_simple_timer.is_some() {
+            timer_box = timer_box.push(
+                text(format!(
+                    "Local timezone: {} — pre-signs 3s early and auto-fires on the exact second for OpenSea, Zora, Manifold, Thirdweb, Highlight, or any contract.",
+                    local_tz_label()
+                ))
+                .size(12)
+                .color(TEXT_MUTED),
+            );
+            timer_box = timer_box.push(
+                row![
+                    text_input(
+                        "2026-12-23 02:30:00 or 02:30:00 or +1m",
+                        &self.simple_timer_input
+                    )
+                    .style(input_style)
+                    .padding(8)
+                    .on_input(Message::SimpleTimerInputChanged)
+                    .width(Length::Fill),
+                    button(text("Stage Time").size(12))
+                        .padding([7, 10])
+                        .style(secondary_button_style)
+                        .on_press(Message::SimpleUseStageTime),
+                    button(text("+1m").size(12))
+                        .padding([7, 10])
+                        .style(secondary_button_style)
+                        .on_press(Message::SimpleTimerInputChanged(format_local_datetime(
+                            ((now_ms + 60_000).max(0) / 1_000) as u64
+                        ))),
+                    button(text("+5m").size(12))
+                        .padding([7, 10])
+                        .style(secondary_button_style)
+                        .on_press(Message::SimpleTimerInputChanged(format_local_datetime(
+                            ((now_ms + 300_000).max(0) / 1_000) as u64
+                        ))),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+            let mut action_row = row![
+                button(
+                    row![
+                        lucide::shield_check().size(13).color(TEXT_PRIMARY),
+                        text("Schedule Dry-Run").size(12),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .padding([8, 14])
+                .style(secondary_button_style)
+                .on_press(Message::SimpleScheduleMint { live: false }),
+                button(
+                    row![
+                        lucide::timer().size(13).color(if live_enabled {
+                            Color::from_rgb(0.02, 0.08, 0.06)
+                        } else {
+                            TEXT_MUTED
+                        }),
+                        text("Schedule Live Mint").size(12),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .padding([8, 14])
+                .style(if live_enabled {
+                    primary_button_style
+                } else {
+                    secondary_button_style
+                })
+                .on_press(Message::SimpleScheduleMint { live: true }),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            if let Some((active_id, _, _)) = active_simple_timer {
+                action_row = action_row.push(
+                    button(
+                        row![
+                            lucide::pause().size(13).color(SEMANTIC_RED),
+                            text("Cancel Timer").size(12),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([8, 14])
+                    .style(danger_button_style)
+                    .on_press(Message::CancelScheduledTask(active_id)),
+                );
+            }
+            timer_box = timer_box.push(action_row);
+        }
+
+        step4_col = step4_col.push(
+            container(timer_box)
+                .padding(14)
+                .width(Length::Fill)
+                .style(elevated_card_style),
+        );
 
         if let Some(summary) = &self.simple_last_tx_summary {
             let mut result_row = row![
@@ -6945,13 +7440,13 @@ impl MasterMintApp {
                         vec![
                             "Manual".to_string(),
                             "Block Number".to_string(),
-                            "Unix Timestamp".to_string(),
+                            "Clock Timer".to_string(),
                         ],
                         Some(self.task_trigger_mode.clone()),
                         Message::TaskTriggerSelected,
                     ),
                     text_input(
-                        "Trigger block or unix timestamp (optional)",
+                        "2026-12-23 02:30:00 · 02:30:00 · +1m · block/unix",
                         &self.task_trigger_value
                     )
                     .style(input_style)
@@ -6973,6 +7468,59 @@ impl MasterMintApp {
                     .on_press(Message::CreateTask),
                 ]
                 .spacing(10)
+                .align_y(Alignment::Center),
+                row![
+                    lucide::timer().size(14).color(ACCENT_MINT_BRIGHT),
+                    text(format!("Timer ({}):", local_tz_label()))
+                        .size(12)
+                        .color(TEXT_SECONDARY),
+                    button(text("+10s").size(11))
+                        .padding([5, 9])
+                        .style(secondary_button_style)
+                        .on_press(Message::TaskTriggerPreset("+10s".to_string())),
+                    button(text("+1m").size(11))
+                        .padding([5, 9])
+                        .style(secondary_button_style)
+                        .on_press(Message::TaskTriggerPreset("+1m".to_string())),
+                    button(text("+5m").size(11))
+                        .padding([5, 9])
+                        .style(secondary_button_style)
+                        .on_press(Message::TaskTriggerPreset("+5m".to_string())),
+                    button(text("Stage Time").size(11))
+                        .padding([5, 9])
+                        .style(secondary_button_style)
+                        .on_press(Message::TaskTriggerPreset("stage".to_string())),
+                    text("Lead ms").size(11).color(TEXT_MUTED),
+                    text_input("3000", &self.task_timer_lead_ms)
+                        .style(input_style)
+                        .padding(6)
+                        .on_input(Message::TaskTimerLeadChanged)
+                        .width(Length::Fixed(68.0)),
+                    text("Offset ms").size(11).color(TEXT_MUTED),
+                    text_input("0", &self.task_timer_offset_ms)
+                        .style(input_style)
+                        .padding(6)
+                        .on_input(Message::TaskTimerOffsetChanged)
+                        .width(Length::Fixed(64.0)),
+                    Space::new().width(Length::Fill),
+                    text(
+                        parse_schedule_time_local_ms(&self.task_trigger_value)
+                            .ok()
+                            .filter(|_| self.task_trigger_mode == "Clock Timer")
+                            .map(|ms| {
+                                let rem = ms - Utc::now().timestamp_millis();
+                                format!(
+                                    "Target {} · in {}",
+                                    format_local_datetime((ms.max(0) / 1_000) as u64),
+                                    format_countdown_ms(rem)
+                                )
+                            })
+                            .unwrap_or_else(|| "Pre-signs before T-0 (all platforms)".to_string())
+                    )
+                    .size(11)
+                    .color(ACCENT_MINT_BRIGHT),
+                ]
+                .spacing(8)
                 .align_y(Alignment::Center),
             ]
             .spacing(10),
@@ -7039,6 +7587,122 @@ impl MasterMintApp {
                     .on_press(Message::ArmTask(t.id))
                 };
 
+                let now_ms = Utc::now().timestamp_millis();
+                let active_timer = self.active_snipes.get(&t.id).copied();
+                let trigger_strip: Element<'_, Message> = {
+                    let (badge_text, badge_color) = if let Some((fire_ms, is_live)) = active_timer {
+                        let rem = fire_ms - now_ms;
+                        let mode = if is_live { "ARMED LIVE" } else { "ARMED DRY" };
+                        (
+                            format!(
+                                "{mode} · {} {} · {}",
+                                format_local_datetime((fire_ms.max(0) / 1_000) as u64),
+                                local_tz_label(),
+                                format_countdown_ms(rem)
+                            ),
+                            if is_live {
+                                SEMANTIC_RED
+                            } else {
+                                ACCENT_MINT_BRIGHT
+                            },
+                        )
+                    } else if let TriggerMode::Timestamp { unix_secs } = t.config.trigger {
+                        let rem = (unix_secs as i64).saturating_mul(1_000) - now_ms;
+                        let cd = if rem > 0 {
+                            format!("in {}", format_countdown_ms(rem))
+                        } else {
+                            "DUE NOW".to_string()
+                        };
+                        (
+                            format!(
+                                "Scheduled: {} {} ({cd})",
+                                format_local_datetime(unix_secs),
+                                local_tz_label()
+                            ),
+                            if rem > 0 {
+                                SEMANTIC_AMBER
+                            } else {
+                                ACCENT_MINT_BRIGHT
+                            },
+                        )
+                    } else if let TriggerMode::BlockNumber { block } = t.config.trigger {
+                        (format!("Trigger: Block >= #{block}"), SEMANTIC_BLUE)
+                    } else {
+                        (
+                            "Trigger: Manual (click Timer to schedule by clock)".to_string(),
+                            TEXT_MUTED,
+                        )
+                    };
+
+                    let mut trow = row![
+                        lucide::timer().size(13).color(badge_color),
+                        text(badge_text).size(12).color(badge_color),
+                        Space::new().width(Length::Fill),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center);
+
+                    if active_timer.is_some() {
+                        trow = trow.push(
+                            button(
+                                row![
+                                    lucide::pause().size(12).color(SEMANTIC_RED),
+                                    text("Cancel Timer").size(11),
+                                ]
+                                .spacing(4)
+                                .align_y(Alignment::Center),
+                            )
+                            .padding([5, 10])
+                            .style(danger_button_style)
+                            .on_press(Message::CancelScheduledTask(t.id)),
+                        );
+                    } else {
+                        trow = trow.push(
+                            button(
+                                row![
+                                    lucide::timer().size(12).color(TEXT_PRIMARY),
+                                    text("Timer Dry-Run").size(11),
+                                ]
+                                .spacing(4)
+                                .align_y(Alignment::Center),
+                            )
+                            .padding([5, 10])
+                            .style(secondary_button_style)
+                            .on_press(Message::ScheduleTask {
+                                id: t.id,
+                                live: false,
+                            }),
+                        );
+                        trow = trow.push(
+                            button(
+                                row![
+                                    lucide::timer().size(12).color(
+                                        if self.settings.safety.allow_live_execution {
+                                            Color::from_rgb(0.02, 0.08, 0.06)
+                                        } else {
+                                            TEXT_MUTED
+                                        }
+                                    ),
+                                    text("Timer Live").size(11),
+                                ]
+                                .spacing(4)
+                                .align_y(Alignment::Center),
+                            )
+                            .padding([5, 10])
+                            .style(if self.settings.safety.allow_live_execution {
+                                primary_button_style
+                            } else {
+                                secondary_button_style
+                            })
+                            .on_press(Message::ScheduleTask {
+                                id: t.id,
+                                live: true,
+                            }),
+                        );
+                    }
+                    trow.into()
+                };
+
                 list = list.push(
                     container(
                         column![
@@ -7067,6 +7731,7 @@ impl MasterMintApp {
                             ))
                             .size(12)
                             .color(TEXT_SECONDARY),
+                            trigger_strip,
                             row![
                                 button(
                                     row![

@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, Local, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -836,6 +836,178 @@ pub fn format_eth(wei: u128) -> String {
     format!("{eth_whole}.{frac:06}")
 }
 
+/// Return the machine's current UTC offset in seconds (e.g., `+25200` for UTC+07:00).
+pub fn local_utc_offset_secs() -> i32 {
+    Local::now().offset().local_minus_utc()
+}
+
+/// Return a compact label for the local UTC offset (e.g., `"UTC+07:00"`).
+pub fn local_tz_label() -> String {
+    let offset = local_utc_offset_secs();
+    let sign = if offset >= 0 { '+' } else { '-' };
+    let abs = offset.unsigned_abs();
+    format!("UTC{sign}{:02}:{:02}", abs / 3600, (abs % 3600) / 60)
+}
+
+/// Format a UNIX timestamp (seconds) as `"YYYY-MM-DD HH:MM:SS"` using an explicit UTC offset.
+pub fn format_datetime_with_offset(unix_secs: u64, offset_secs: i32) -> String {
+    let Some(offset) = FixedOffset::east_opt(offset_secs) else {
+        return unix_secs.to_string();
+    };
+    match Utc.timestamp_opt(unix_secs as i64, 0).single() {
+        Some(dt) => dt
+            .with_timezone(&offset)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string(),
+        None => unix_secs.to_string(),
+    }
+}
+
+/// Format a UNIX timestamp (seconds) as `"YYYY-MM-DD HH:MM:SS"` in the user's local timezone.
+pub fn format_local_datetime(unix_secs: u64) -> String {
+    format_datetime_with_offset(unix_secs, local_utc_offset_secs())
+}
+
+/// Format a remaining duration in milliseconds as `"HH:MM:SS"` or `"Xd HH:MM:SS"`.
+pub fn format_countdown_ms(remaining_ms: i64) -> String {
+    if remaining_ms <= 0 {
+        return "00:00:00".to_string();
+    }
+    // Round up partial seconds so users don't see `00:00:00` while 400ms still remain.
+    let total_secs = (remaining_ms + 999) / 1000;
+    let days = total_secs / 86_400;
+    let hours = (total_secs % 86_400) / 3_600;
+    let mins = (total_secs % 3_600) / 60;
+    let secs = total_secs % 60;
+    if days > 0 {
+        format!("{days}d {hours:02}:{mins:02}:{secs:02}")
+    } else {
+        format!("{hours:02}:{mins:02}:{secs:02}")
+    }
+}
+
+/// Parse a user-supplied mint schedule time into exact UNIX milliseconds.
+///
+/// Supports:
+/// - Relative offsets: `+500ms`, `+10s`, `+5m`, `+2h`
+/// - Raw UNIX seconds (`1797967800`) or milliseconds (`1797967800000`)
+/// - RFC 3339 / ISO-8601 (`2026-12-23T02:30:00+07:00`, `2026-12-22T19:30:00Z`)
+/// - Date-time without offset (`2026-12-23 02:30:00`, `2026-12-23 02:30`, `2026-12-23T02:30:00`)
+/// - Clock time only (`02:30:00`, `02:30`) — uses today in `offset_secs`, rolling to tomorrow if already passed.
+pub fn parse_schedule_time_ms(raw: &str, now_ms: i64, offset_secs: i32) -> Result<i64, CoreError> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(CoreError::InvalidValue(
+            "schedule time cannot be empty (use e.g. 2026-12-23 02:30:00, 02:30:00, +1m, or unix)"
+                .to_string(),
+        ));
+    }
+
+    // 1. Relative offset (`+10s`, `+2m`, `+1h`, `+500ms`)
+    if let Some(rel) = s.strip_prefix('+') {
+        let rel_l = rel.trim().to_ascii_lowercase();
+        let (num_str, mult_ms): (&str, i64) = if let Some(n) = rel_l.strip_suffix("ms") {
+            (n.trim(), 1)
+        } else if let Some(n) = rel_l.strip_suffix('s') {
+            (n.trim(), 1_000)
+        } else if let Some(n) = rel_l.strip_suffix('m') {
+            (n.trim(), 60_000)
+        } else if let Some(n) = rel_l.strip_suffix('h') {
+            (n.trim(), 3_600_000)
+        } else {
+            return Err(CoreError::InvalidValue(format!(
+                "invalid relative time '{raw}' (use +10s, +5m, +1h, or +500ms)"
+            )));
+        };
+        let qty = num_str.parse::<i64>().map_err(|_| {
+            CoreError::InvalidValue(format!("invalid relative duration number in '{raw}'"))
+        })?;
+        if qty < 0 {
+            return Err(CoreError::InvalidValue(format!(
+                "relative duration must be non-negative: '{raw}'"
+            )));
+        }
+        return now_ms
+            .checked_add(qty.saturating_mul(mult_ms))
+            .ok_or_else(|| CoreError::InvalidValue("relative time overflow".to_string()));
+    }
+
+    // 2. Raw UNIX timestamp (seconds or milliseconds)
+    if s.chars().all(|c| c.is_ascii_digit()) {
+        let val = s
+            .parse::<i64>()
+            .map_err(|_| CoreError::InvalidValue(format!("invalid unix timestamp: '{raw}'")))?;
+        return if val >= 100_000_000_000 {
+            Ok(val)
+        } else {
+            Ok(val.saturating_mul(1_000))
+        };
+    }
+
+    // 3. RFC 3339 / ISO-8601 with explicit timezone offset or `Z`
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Ok(dt.timestamp_millis());
+    }
+
+    let offset = FixedOffset::east_opt(offset_secs)
+        .ok_or_else(|| CoreError::InvalidValue(format!("invalid UTC offset: {offset_secs}")))?;
+
+    // 4. Local date-time without explicit offset
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+    ] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(s, fmt) {
+            return offset
+                .from_local_datetime(&naive)
+                .single()
+                .map(|dt| dt.timestamp_millis())
+                .ok_or_else(|| {
+                    CoreError::InvalidValue(format!("ambiguous local datetime: '{raw}'"))
+                });
+        }
+    }
+
+    // 5. Time-of-day only (`HH:MM:SS` or `HH:MM`) — today in `offset`, or tomorrow if passed
+    for fmt in ["%H:%M:%S%.f", "%H:%M:%S", "%H:%M"] {
+        if let Ok(naive_time) = NaiveTime::parse_from_str(s, fmt) {
+            let now_dt = Utc
+                .timestamp_millis_opt(now_ms)
+                .single()
+                .ok_or_else(|| CoreError::InvalidValue("invalid current clock".to_string()))?
+                .with_timezone(&offset);
+            let mut target_date = now_dt.date_naive();
+            let mut candidate = target_date.and_time(naive_time);
+            if let Some(dt) = offset.from_local_datetime(&candidate).single()
+                && dt.timestamp_millis() <= now_ms
+            {
+                target_date = target_date
+                    .succ_opt()
+                    .ok_or_else(|| CoreError::InvalidValue("date overflow".to_string()))?;
+                candidate = target_date.and_time(naive_time);
+            }
+            return offset
+                .from_local_datetime(&candidate)
+                .single()
+                .map(|dt| dt.timestamp_millis())
+                .ok_or_else(|| CoreError::InvalidValue(format!("invalid local time: '{raw}'")));
+        }
+    }
+
+    Err(CoreError::InvalidValue(format!(
+        "unrecognized time '{raw}' (use YYYY-MM-DD HH:MM:SS, HH:MM:SS, +1m, RFC3339, or unix)"
+    )))
+}
+
+/// Parse a user-supplied mint schedule time using the current system clock & local timezone.
+pub fn parse_schedule_time_local_ms(raw: &str) -> Result<i64, CoreError> {
+    parse_schedule_time_ms(raw, Utc::now().timestamp_millis(), local_utc_offset_secs())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -937,5 +1109,82 @@ mod tests {
         assert_eq!(parse_wei("0xde0b6b3a7640000").unwrap(), 10u128.pow(18));
         assert_eq!(format_eth(1_500_000_000_000_000_000), "1.500000");
         assert!(parse_wei("not-a-number").is_err());
+    }
+
+    #[test]
+    fn parses_schedule_times_across_formats() {
+        // 2026-12-22 23:00:00 UTC+07:00 = 2026-12-22T16:00:00Z
+        let now_ms = DateTime::parse_from_rfc3339("2026-12-22T16:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let wib = 7 * 3600;
+
+        // Relative offsets
+        assert_eq!(
+            parse_schedule_time_ms("+10s", now_ms, wib).unwrap(),
+            now_ms + 10_000
+        );
+        assert_eq!(
+            parse_schedule_time_ms("+2m", now_ms, wib).unwrap(),
+            now_ms + 120_000
+        );
+        assert_eq!(
+            parse_schedule_time_ms("+500ms", now_ms, wib).unwrap(),
+            now_ms + 500
+        );
+
+        // Unix seconds & milliseconds
+        assert_eq!(
+            parse_schedule_time_ms("1797967800", now_ms, wib).unwrap(),
+            1_797_967_800_000
+        );
+        assert_eq!(
+            parse_schedule_time_ms("1797967800250", now_ms, wib).unwrap(),
+            1_797_967_800_250
+        );
+
+        // RFC3339
+        assert_eq!(
+            parse_schedule_time_ms("2026-12-22T19:30:00Z", now_ms, wib).unwrap(),
+            DateTime::parse_from_rfc3339("2026-12-23T02:30:00+07:00")
+                .unwrap()
+                .timestamp_millis()
+        );
+
+        // Local date-time without offset (WIB)
+        assert_eq!(
+            parse_schedule_time_ms("2026-12-23 02:30:00", now_ms, wib).unwrap(),
+            DateTime::parse_from_rfc3339("2026-12-22T19:30:00Z")
+                .unwrap()
+                .timestamp_millis()
+        );
+
+        // Time-of-day rolls to tomorrow when earlier than current local time (23:00 WIB)
+        assert_eq!(
+            parse_schedule_time_ms("02:30:00", now_ms, wib).unwrap(),
+            DateTime::parse_from_rfc3339("2026-12-23T02:30:00+07:00")
+                .unwrap()
+                .timestamp_millis()
+        );
+        // Same day when later than 23:00 WIB
+        assert_eq!(
+            parse_schedule_time_ms("23:30", now_ms, wib).unwrap(),
+            DateTime::parse_from_rfc3339("2026-12-22T23:30:00+07:00")
+                .unwrap()
+                .timestamp_millis()
+        );
+
+        // Format helpers
+        let ts_secs = DateTime::parse_from_rfc3339("2026-12-22T19:30:00Z")
+            .unwrap()
+            .timestamp() as u64;
+        assert_eq!(
+            format_datetime_with_offset(ts_secs, wib),
+            "2026-12-23 02:30:00"
+        );
+        assert_eq!(format_countdown_ms(0), "00:00:00");
+        assert_eq!(format_countdown_ms(400), "00:00:01");
+        assert_eq!(format_countdown_ms(3_661_000), "01:01:01");
+        assert_eq!(format_countdown_ms(90_061_000), "1d 01:01:01");
     }
 }

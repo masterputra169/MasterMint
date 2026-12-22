@@ -2,6 +2,18 @@
 
 All notable changes to **MasterMint** are documented in this file.
 
+## [0.2.4] - 2026-12-22
+
+### Added
+- **Universal Clock-Time Scheduled Mint Timer (All Platforms)**: Schedule auto-firing mints by human-readable clock time (`2026-12-23 02:30:00`, `02:30:00`, `+1m`, `+10s`, RFC 3339, or Unix timestamp) across **OpenSea SeaDrop, Zora, Manifold, Thirdweb, Highlight, Magic Eden, and generic contracts**.
+- **Shared Time Parser & Formatter (`crates/core`)**: Added `parse_schedule_time_ms()`, `parse_schedule_time_local_ms()`, `format_local_datetime()`, `local_tz_label()`, and `format_countdown_ms()` with full unit tests.
+- **Pre-Signed Precision Scheduler (`crates/engine`)**: Added `ScheduledMintOptions` and `schedule_mint_at_time()`, upgrading `TriggerMode::Timestamp` to warm RPC sockets 5s early, pre-sign EIP-1559 raw transactions in RAM (`lead_ms`, default `3000ms`), and fire with `1ms` adaptive precision sleep + optional `offset_ms`.
+- **CLI Clock-Time Scheduling**: Added `--at`, `--lead-ms`, and `--offset-ms` to `mastermint snipe` and `--trigger-at` to `mastermint target create`.
+- **GUI Live Countdowns & Quick Presets (`mastermint-app`)**:
+  - **Analyzer**: `Load into Tasks & Sniper` and `Select Phase` now auto-fill `"Clock Timer"` in local timezone whenever an upcoming `start_time` is detected on any platform.
+  - **Tasks & Sniper**: Quick presets (`+10s`, `+1m`, `+5m`, `Stage Time`), `Lead ms`, `Offset ms`, live ticking countdown pills on every task card, and `Timer Dry-Run` / `Timer Live` / `Cancel Timer` controls.
+  - **Simple Mode Step 4**: Optional **Schedule by Clock Time (All Platforms)** card with auto-filled stage time, live countdown badge, and `Cancel Timer`.
+
 ## [0.2.3] - 2026-12-21
 
 ### Fixed

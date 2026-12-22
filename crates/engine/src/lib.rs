@@ -845,6 +845,39 @@ pub struct PresignedSnipeBundle {
     pub items: Vec<PresignedTxItem>,
 }
 
+/// Options for universal clock-time scheduled minting (works across all NFT platforms).
+#[derive(Debug, Clone)]
+pub struct ScheduledMintOptions {
+    /// Target mint open timestamp in UNIX milliseconds.
+    pub trigger_unix_ms: i64,
+    /// Lead window (ms) before trigger to warm TLS sockets and pre-sign raw EIP-1559 tx(s) in RAM.
+    pub pre_sign_lead_ms: u64,
+    /// Fine-tuning offset (ms) relative to `trigger_unix_ms` (e.g. `-150` to fire early, `+200` after).
+    pub offset_ms: i64,
+    /// Dry-run simulation mode (safe default).
+    pub dry_run: bool,
+    /// Optional wallet group override.
+    pub wallet_group: Option<String>,
+    /// Optional explicit wallet addresses override.
+    pub wallet_addresses: Vec<String>,
+    /// Skip pre-flight simulation when executing fallback path.
+    pub skip_simulation: bool,
+}
+
+impl ScheduledMintOptions {
+    pub fn dry_run_at(trigger_unix_ms: i64) -> Self {
+        Self {
+            trigger_unix_ms,
+            pre_sign_lead_ms: 3_000,
+            offset_ms: 0,
+            dry_run: true,
+            wallet_group: None,
+            wallet_addresses: Vec::new(),
+            skip_simulation: false,
+        }
+    }
+}
+
 /// Unified core engine powering both the Native Desktop GUI (`mastermint-app`) and CLI/MCP (`mastermint`).
 #[derive(Clone)]
 pub struct MasterMintEngine {
@@ -3080,6 +3113,139 @@ impl MasterMintEngine {
         })
     }
 
+    /// Wait until an exact clock time (`trigger_unix_ms + offset_ms`), pre-warming RPC sockets and
+    /// optionally pre-signing transactions in RAM `pre_sign_lead_ms` before launch.
+    /// Works across ALL platforms (OpenSea SeaDrop, Zora, Manifold, Thirdweb, Highlight, generic).
+    async fn wait_and_maybe_presign(
+        &self,
+        req: &MintExecutionRequest,
+        pool: &RpcPool,
+        fire_at_ms: i64,
+        pre_sign_lead_ms: u64,
+        deadline: Option<tokio::time::Instant>,
+    ) -> anyhow::Result<Option<PresignedSnipeBundle>> {
+        let mut warmed_final = false;
+        let mut presigned_attempted = false;
+        let mut presigned_bundle: Option<PresignedSnipeBundle> = None;
+        let lead_ms = pre_sign_lead_ms.max(250) as i128;
+
+        loop {
+            let now_ms = Utc::now().timestamp_millis() as i128;
+            let rem_ms = (fire_at_ms as i128) - now_ms;
+            if rem_ms <= 0 {
+                return Ok(presigned_bundle);
+            }
+            if let Some(dl) = deadline
+                && tokio::time::Instant::now() >= dl
+            {
+                bail!("snipe timed out waiting for scheduled time {fire_at_ms}ms");
+            }
+            // Pre-warm TLS sockets 5s before launch so sockets stay hot at t=0.
+            if rem_ms <= 5_000.max(lead_ms + 1_000) && !warmed_final {
+                warmed_final = true;
+                pool.warm_connections().await;
+            }
+            // Pre-sign raw EIP-1559 tx(s) in RAM before t=0 for live runs.
+            if !req.dry_run && rem_ms <= lead_ms && !presigned_attempted {
+                presigned_attempted = true;
+                match self.prepare_presigned_snipe(req).await {
+                    Ok(bundle) => {
+                        self.emit_log(
+                            "INFO",
+                            format!(
+                                "Pre-signed {} wallet tx(s) for target {} ({}ms before launch)",
+                                bundle.items.len(),
+                                req.target_id,
+                                rem_ms.max(0)
+                            ),
+                        );
+                        presigned_bundle = Some(bundle);
+                    }
+                    Err(err) => {
+                        self.emit_log(
+                            "WARN",
+                            format!(
+                                "Pre-sign skipped for target {} ({err}); will sign at trigger",
+                                req.target_id
+                            ),
+                        );
+                    }
+                }
+                continue;
+            }
+            // Adaptive precision sleep: coarse while far away, tightens to 1ms inside final 150ms.
+            let sleep_ms = if rem_ms > 30_000 {
+                2_000
+            } else if rem_ms > 2_000 {
+                500
+            } else if rem_ms > 150 {
+                25
+            } else {
+                1
+            };
+            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+        }
+    }
+
+    /// Schedule a universal clock-time mint for any target/platform.
+    /// Enforces safety policy up front so live runs fail fast before waiting.
+    pub async fn schedule_mint_at_time(
+        &self,
+        target_id: Uuid,
+        opts: ScheduledMintOptions,
+    ) -> anyhow::Result<MintExecutionReport> {
+        let (target_res, settings_res) =
+            tokio::join!(self.get_target(target_id), self.storage.load_settings());
+        let target = target_res?;
+        let settings = settings_res?;
+        let effective_safety = merge_safety(&settings.safety, &target.config.safety)?;
+        if !opts.dry_run && !effective_safety.allow_live_execution {
+            bail!("Safety policy blocks live scheduled mint: enable allow_live_execution first");
+        }
+        let req = MintExecutionRequest {
+            target_id,
+            wallet_group: opts.wallet_group,
+            wallet_addresses: opts.wallet_addresses,
+            mev_mode_override: None,
+            max_gas_gwei_override: None,
+            dry_run: opts.dry_run,
+            skip_simulation: opts.skip_simulation,
+        };
+        let pool = self.rpc_pool(target.config.chain_id).await?;
+        let fire_at_ms = opts.trigger_unix_ms.saturating_add(opts.offset_ms);
+        let target_secs = (fire_at_ms.max(0) / 1_000) as u64;
+        self.emit_log(
+            "INFO",
+            format!(
+                "Scheduled mint '{}' at {} ({}, dry_run={}, lead={}ms, offset={}ms)",
+                target.label,
+                mastermint_core::format_local_datetime(target_secs),
+                mastermint_core::local_tz_label(),
+                opts.dry_run,
+                opts.pre_sign_lead_ms,
+                opts.offset_ms
+            ),
+        );
+        let presigned = self
+            .wait_and_maybe_presign(&req, &pool, fire_at_ms, opts.pre_sign_lead_ms, None)
+            .await?;
+        let reason = format!(
+            "clock timer reached {} ({})",
+            mastermint_core::format_local_datetime(target_secs),
+            mastermint_core::local_tz_label()
+        );
+        let _ = self.events.send(EngineEvent::SnipeTriggered {
+            target_id,
+            reason: reason.clone(),
+        });
+        self.emit_log("INFO", format!("Scheduled mint triggered: {reason}"));
+        if let Some(bundle) = presigned {
+            self.fire_presigned_snipe(bundle).await
+        } else {
+            self.execute_mint(req).await
+        }
+    }
+
     pub async fn snipe_target(
         &self,
         req: MintExecutionRequest,
@@ -3090,36 +3256,16 @@ impl MasterMintEngine {
         // Pre-warm TCP/TLS connections immediately while arming sniper.
         pool.warm_connections().await;
         let deadline = tokio::time::Instant::now() + max_wait;
+        let mut presigned_ready: Option<PresignedSnipeBundle> = None;
 
         let trigger_reason = match &target.config.trigger {
             TriggerMode::Manual => "manual trigger".to_string(),
             TriggerMode::Timestamp { unix_secs } => {
-                let mut warmed_final = false;
-                loop {
-                    let now_ms = Utc::now().timestamp_millis() as i128;
-                    let target_ms = (*unix_secs as i128) * 1000;
-                    let rem_ms = target_ms - now_ms;
-                    if rem_ms <= 0 {
-                        break format!("timestamp {unix_secs} reached");
-                    }
-                    if tokio::time::Instant::now() >= deadline {
-                        bail!("snipe timed out waiting for timestamp {unix_secs}");
-                    }
-                    // Pre-warm TLS sockets 5s before launch so sockets are hot at t=0.
-                    if rem_ms <= 5_000 && !warmed_final {
-                        warmed_final = true;
-                        pool.warm_connections().await;
-                    }
-                    // Adaptive precision sleep: tightens to 1ms inside the final 150ms window.
-                    let sleep_ms = if rem_ms > 2_000 {
-                        500
-                    } else if rem_ms > 150 {
-                        25
-                    } else {
-                        1
-                    };
-                    tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
-                }
+                let fire_at_ms = (*unix_secs as i64).saturating_mul(1_000);
+                presigned_ready = self
+                    .wait_and_maybe_presign(&req, &pool, fire_at_ms, 3_000, Some(deadline))
+                    .await?;
+                format!("timestamp {unix_secs} reached")
             }
             TriggerMode::BlockNumber { block } => {
                 if let Some(ws_url) = pool.first_ws_url() {
@@ -3293,7 +3439,11 @@ impl MasterMintEngine {
             reason: trigger_reason.clone(),
         });
         self.emit_log("INFO", format!("Snipe triggered: {trigger_reason}"));
-        self.execute_mint(req).await
+        if let Some(bundle) = presigned_ready {
+            self.fire_presigned_snipe(bundle).await
+        } else {
+            self.execute_mint(req).await
+        }
     }
 
     /// Artemis-style (`Collector -> Strategy -> Executor`) mempool auto-backrun engine.
